@@ -1,0 +1,7 @@
+/bin/
+server/web/node_modules/
+entry-app/.gradle/
+entry-app/.kotlin/
+entry-app/build/
+entry-app/app/build/
+entry-app/local.properties

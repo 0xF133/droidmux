@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">DroidMux Entry</string>
+    <string name="accessibility_label">DroidMux 配对读取</string>
+    <string name="accessibility_description">读取系统无线调试配对弹窗中的 6 位配对码与端口，部署完成后自动关闭。</string>
+</resources>

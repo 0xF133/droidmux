@@ -1,0 +1,63 @@
+// droidmux protocol contract (v1).
+//
+// Wire format: Apache Fory Xlang binary (fory.WithXlang(true)).
+// Envelope.payload carries the Fory-serialized message selected by Envelope.type.
+package droidmux.protocol;
+
+option go_package = "droidmux/protocol;protocol";
+
+enum MessageType {
+  // 0 is reserved as the zero value so a missing type field is detectable.
+  UNKNOWN = 0;
+  REGISTER = 1;
+  HEARTBEAT = 2;
+  TASK = 3;
+  RESULT = 4;
+  ERROR = 5;
+}
+
+message RegisterPayload {
+  string device_id = 1;
+  list<string> capabilities = 2;
+  string android_version = 3;
+  string model = 4;
+  // Optional per-device credential validated by the server when configured.
+  string device_token = 5;
+}
+
+message HeartbeatPayload {
+  string device_id = 1;
+  string status = 2;
+  string last_task_id = 3;
+}
+
+message TaskPayload {
+  string task_id = 1;
+  string task_type = 2;
+  // JSON-encoded task parameters (schema is defined per task_type).
+  bytes params = 3;
+  int32 timeout = 4;
+}
+
+message ResultPayload {
+  string task_id = 1;
+  string status = 2;
+  // JSON-encoded task result data.
+  bytes data = 3;
+  optional string error_code = 4;
+}
+
+message ErrorPayload {
+  string code = 1;
+  // "message" is an FDL keyword, so the wire field is named message_text.
+  string message_text = 2;
+  string related_msg_id = 3;
+}
+
+message Envelope {
+  int32 version = 1;
+  string msg_id = 2;
+  MessageType type = 3;
+  int64 timestamp = 4;
+  bytes payload = 5;
+}
