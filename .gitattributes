@@ -1,0 +1,14 @@
+# GitHub Linguist language statistics.
+# The embedded WebUI bundle and lockfile are build/dependency artifacts, not
+# source: keep them out of the language composition bar.
+server/web/dist/** linguist-generated=true linguist-vendored=true
+server/web/package-lock.json linguist-generated=true
+
+# Explicit source language labels.
+*.go linguist-language=Go
+*.kt linguist-language=Kotlin
+*.svelte linguist-language=Svelte
+*.js linguist-language=JavaScript
+*.css linguist-language=CSS
+*.sh linguist-language=Shell
+Makefile linguist-language=Makefile

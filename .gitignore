@@ -5,3 +5,6 @@ entry-app/.kotlin/
 entry-app/build/
 entry-app/app/build/
 entry-app/local.properties
+entry-app/signing.properties
+*.jks
+*.keystore

@@ -52,7 +52,11 @@ func parseRoutes(raw []string) ([]tunnel.TunnelConfig, error) {
 	return routes, nil
 }
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print version and exit")
 	httpAddr := flag.String("http", ":8081", "WebSocket handshake listen address")
 	publicAddr := flag.String("public", "127.0.0.1:15555", "legacy single-route public TCP listen address")
 	tunnelID := flag.String("tunnel-id", "", "legacy single-route expected tunnel_id (empty accepts any)")
@@ -63,6 +67,10 @@ func main() {
 	tlsKey := flag.String("tls-key", "", "TLS key file (requires -tls-cert)")
 	strict := flag.Bool("strict", envBool("DROIDMUX_STRICT"), "fail-closed mode: require TLS and tokens on every route")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("droidmux-tunnel", version)
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if (*tlsCert == "") != (*tlsKey == "") {

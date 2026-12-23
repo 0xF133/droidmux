@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -18,7 +19,11 @@ import (
 	"droidmux/protocol"
 )
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print version and exit")
 	url := flag.String("url", "ws://127.0.0.1:8080/ws/device", "C2 device WebSocket URL")
 	deviceID := flag.String("device-id", "mock-device", "device identifier")
 	model := flag.String("model", "mock-model", "device model")
@@ -36,6 +41,10 @@ func main() {
 	tunnelTarget := flag.String("tunnel-target", envOrDefault("DROIDMUX_TUNNEL_TARGET", "127.0.0.1:5555"), "local TCP target for tunnel forwarding")
 	tunnelDialTimeout := flag.Duration("tunnel-dial-timeout", 5*time.Second, "tunnel local target dial timeout")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("droidmux-agent", version)
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	psks := parsePSKList(*psk)
@@ -83,16 +92,18 @@ func main() {
 	defer releaseLock(lock)
 
 	client, err := c2client.New(c2client.Config{
-		URL:               *url,
-		DeviceID:          *deviceID,
-		DeviceToken:       *deviceToken,
-		Model:             *model,
-		AndroidVersion:    *androidVersion,
-		HeartbeatInterval: *heartbeat,
-		ReplayWindow:      clientReplayWindow,
-		Executor:          executor.NewDeviceRegistry(),
-		Codec:             protocol.NewCodecKeys(psks...),
-		Logger:            logger,
+		URL:                 *url,
+		DeviceID:            *deviceID,
+		DeviceToken:         *deviceToken,
+		Model:               *model,
+		AndroidVersion:      *androidVersion,
+		HeartbeatInterval:   *heartbeat,
+		ReplayWindow:        clientReplayWindow,
+		Executor:            executor.NewDeviceRegistry(),
+		Codec:               protocol.NewCodecKeys(psks...),
+		Logger:              logger,
+		EnableTerminal:      true,
+		TerminalMaxSessions: 1,
 	})
 	if err != nil {
 		logger.Error("agent config error", "err", err)

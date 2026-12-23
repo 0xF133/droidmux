@@ -40,6 +40,24 @@ func validatePayload(t MessageType, payload []byte) error {
 			return fmt.Errorf("%w: payload: %v", ErrMalformed, err)
 		}
 		return validateErrorPayload(&p)
+	case TypeSessionOpen:
+		var p SessionOpenPayload
+		if err := getFory().Deserialize(payload, &p); err != nil {
+			return fmt.Errorf("%w: payload: %v", ErrMalformed, err)
+		}
+		return validateSessionOpenPayload(&p)
+	case TypeSessionData:
+		var p SessionDataPayload
+		if err := getFory().Deserialize(payload, &p); err != nil {
+			return fmt.Errorf("%w: payload: %v", ErrMalformed, err)
+		}
+		return validateSessionDataPayload(&p)
+	case TypeSessionClose:
+		var p SessionClosePayload
+		if err := getFory().Deserialize(payload, &p); err != nil {
+			return fmt.Errorf("%w: payload: %v", ErrMalformed, err)
+		}
+		return validateSessionClosePayload(&p)
 	default:
 		return fmt.Errorf("%w: %q", ErrUnknownType, t)
 	}
@@ -122,4 +140,31 @@ func requireString(field, value string) error {
 		return fmt.Errorf("%w: %s", ErrMissingField, field)
 	}
 	return nil
+}
+
+func validateSessionOpenPayload(p *SessionOpenPayload) error {
+	if err := requireString("session_id", p.SessionId); err != nil {
+		return err
+	}
+	if err := requireString("kind", p.Kind); err != nil {
+		return err
+	}
+	if p.Cols < 0 || p.Cols > 1000 || p.Rows < 0 || p.Rows > 1000 {
+		return fmt.Errorf("%w: cols/rows out of range", ErrMalformed)
+	}
+	return nil
+}
+
+func validateSessionDataPayload(p *SessionDataPayload) error {
+	if err := requireString("session_id", p.SessionId); err != nil {
+		return err
+	}
+	if len(p.Data) == 0 {
+		return fmt.Errorf("%w: data", ErrMissingField)
+	}
+	return nil
+}
+
+func validateSessionClosePayload(p *SessionClosePayload) error {
+	return requireString("session_id", p.SessionId)
 }

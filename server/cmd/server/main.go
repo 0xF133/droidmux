@@ -5,21 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"droidmux/protocol"
 	"droidmux/server/internal/registry"
-	"droidmux/server/internal/state"
+	"droidmux/server/internal/store"
 	"droidmux/server/internal/taskqueue"
 	"droidmux/server/internal/ws"
 )
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print version and exit")
 	addr := flag.String("addr", ":8080", "listen address")
 	tlsCert := flag.String("tls-cert", "", "TLS certificate file (requires -tls-key)")
 	tlsKey := flag.String("tls-key", "", "TLS key file (requires -tls-cert)")
@@ -33,9 +39,17 @@ func main() {
 	strict := flag.Bool("strict", envBool("DROIDMUX_STRICT"), "fail-closed mode: require TLS, PSK, admin token, device tokens and replay window")
 	rbacFile := flag.String("rbac-file", os.Getenv("DROIDMUX_RBAC_FILE"), "JSON map of token -> role (admin|operator|viewer)")
 	replayWindow := flag.Duration("replay-window", 5*time.Minute, "reject messages with timestamp outside this window; 0 disables")
+	historyDir := flag.String("history-dir", os.Getenv("DROIDMUX_HISTORY_DIR"), "directory for task/audit history journals (default: state file directory)")
+	historyMaxBytes := flag.Int64("history-max-bytes", store.DefaultMaxBytes, "rotate history journal segments after this many bytes")
+	historyKeep := flag.Int("history-keep", store.DefaultKeep, "number of history journal segments to keep per journal")
+	terminalIdle := flag.Duration("terminal-idle-timeout", 10*time.Minute, "close an idle operator terminal session after this duration; 0 disables")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if *showVersion {
+		fmt.Println("droidmux-server", version)
+		return
+	}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		logger.Error("both -tls-cert and -tls-key must be provided")
 		os.Exit(1)
@@ -92,39 +106,70 @@ func main() {
 	}
 	reg := registry.New()
 	q := taskqueue.NewWithHistoryLimit(*taskHistoryLimit)
-	if err := state.Load(*stateFile, reg, q); err != nil {
-		logger.Error("load state", "err", err)
-		os.Exit(1)
+	var hist store.Store
+	if *stateFile != "" {
+		dir := *historyDir
+		if dir == "" {
+			dir = filepath.Dir(*stateFile)
+		}
+		fs, err := store.Open(store.FileConfig{
+			SnapshotPath: *stateFile, HistoryDir: dir,
+			MaxBytes: *historyMaxBytes, Keep: *historyKeep, Logger: logger,
+		})
+		if err != nil {
+			logger.Error("open state store", "err", err)
+			os.Exit(1)
+		}
+		hist = fs
+		defer func() {
+			if err := fs.Close(); err != nil {
+				logger.Warn("close state store", "err", err)
+			}
+		}()
+		snap, err := fs.LoadSnapshot()
+		if err != nil {
+			logger.Error("load state", "err", err)
+			os.Exit(1)
+		}
+		reg.Restore(snap.Devices)
+		q.Restore(snap.Tasks, time.Now())
 	}
 	hub := ws.NewHub(reg, q, logger,
+		ws.WithStore(hist),
 		ws.WithCodec(protocol.NewCodecKeys(psks...)),
 		ws.WithRoleTokens(roles),
 		ws.WithDeviceTokens(deviceTokens),
 		ws.WithHeartbeatTimeout(*heartbeatTimeout),
 		ws.WithReplayWindow(*replayWindow),
+		ws.WithTerminalIdleTimeout(*terminalIdle),
 	)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *stateFile != "" {
+	saveDone := make(chan struct{})
+	if hist != nil {
 		go func() {
+			defer close(saveDone)
+			save := func() {
+				if err := hist.SaveSnapshot(store.Snapshot{Devices: reg.List(), Tasks: q.ActiveTasks()}); err != nil {
+					logger.Warn("save state", "err", err)
+				}
+			}
 			ticker := time.NewTicker(2 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
-					if err := state.Save(*stateFile, reg, q); err != nil {
-						logger.Warn("save state", "err", err)
-					}
+					save()
 					return
 				case <-ticker.C:
-					if err := state.Save(*stateFile, reg, q); err != nil {
-						logger.Warn("save state", "err", err)
-					}
+					save()
 				}
 			}
 		}()
+	} else {
+		close(saveDone)
 	}
 
 	go hub.Run(ctx, time.Second)
@@ -150,6 +195,8 @@ func main() {
 		logger.Info("c2 server listening", "addr", *addr, "tls", false)
 		serveErr = srv.ListenAndServe()
 	}
+	stop()
+	<-saveDone
 	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		logger.Error("server stopped", "err", serveErr)
 		os.Exit(1)

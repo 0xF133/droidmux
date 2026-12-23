@@ -59,7 +59,6 @@ func (s *Server) acceptLoop(ctx context.Context, rt *tunnelRoute) error {
 		if sess != nil {
 			rt.nextStream++
 			id = rt.nextStream
-			sess.mux.add(id, conn)
 		}
 		rt.mu.Unlock()
 
@@ -67,16 +66,12 @@ func (s *Server) acceptLoop(ctx context.Context, rt *tunnelRoute) error {
 			_ = conn.Close()
 			continue
 		}
-		if err := sess.mux.writeFrame(FrameOpen, id, nil); err != nil {
-			sess.mux.closeStream(id)
-			continue
-		}
-		go sess.mux.pump(id, conn, sess.done)
+		sess.mux.openLocal(id, conn, true)
 	}
 }
 
 func (rt *tunnelRoute) validateHello(h Hello) string {
-	if h.Version != Version {
+	if NegotiateVersion(h.Version) == 0 {
 		return "unsupported version"
 	}
 	if rt.tunnelID != "" && h.TunnelID != rt.tunnelID {

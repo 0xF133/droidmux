@@ -209,6 +209,8 @@ func NewDeviceRegistry() *Registry {
 	_ = r.Register("shell", shellHandler{})
 	_ = r.Register("file_get", fileGetHandler{})
 	_ = r.Register("file_put", filePutHandler{})
+	_ = r.Register("file_list", fileListHandler{})
+	_ = r.Register("file_delete", fileDeleteHandler{})
 	_ = r.Register("cancel", cancelHandler{reg: r})
 	return r
 }

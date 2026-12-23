@@ -42,7 +42,11 @@ func validateStrict(strict bool, serverURL, token string) error {
 	return nil
 }
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print version and exit")
 	serverURL := flag.String("url", "ws://127.0.0.1:8081/ws/tunnel", "tunnel server WebSocket URL")
 	tunnelID := flag.String("tunnel-id", "adb-device", "tunnel identifier")
 	token := flag.String("token", "", "shared handshake token")
@@ -50,6 +54,10 @@ func main() {
 	dialTimeout := flag.Duration("dial-timeout", 5*time.Second, "target dial timeout")
 	strict := flag.Bool("strict", envBool("DROIDMUX_STRICT"), "fail-closed mode: require wss:// and token")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("droidmux-tunnel", version)
+		return
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if err := validateStrict(*strict, *serverURL, *token); err != nil {

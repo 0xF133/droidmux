@@ -1,0 +1,5 @@
+# Recorded artifact sizes for verify.sh comparison (bytes).
+# Update intentionally when dependencies or features change.
+server_bytes=9482364
+web_dist_bytes=63577
+web_js_gzip_bytes=20641

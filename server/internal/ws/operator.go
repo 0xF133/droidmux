@@ -87,7 +87,8 @@ func (h *Hub) handleOperator(w http.ResponseWriter, r *http.Request) {
 
 	h.mu.Lock()
 	h.operators[oc] = struct{}{}
-	if data, err := json.Marshal(OperatorEvent{Type: EventSnapshot, Devices: h.reg.List()}); err == nil {
+	ev := OperatorEvent{Seq: h.eventSeq, Type: EventSnapshot, Devices: h.reg.List()}
+	if data, err := json.Marshal(ev); err == nil {
 		oc.trySend(data)
 	}
 	h.mu.Unlock()
@@ -110,12 +111,15 @@ func (h *Hub) handleOperator(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) broadcast(ev OperatorEvent) {
+	h.mu.Lock()
+	h.eventSeq++
+	ev.Seq = h.eventSeq
 	data, err := json.Marshal(ev)
 	if err != nil {
+		h.mu.Unlock()
 		h.log.Error("marshal operator event", "err", err)
 		return
 	}
-	h.mu.Lock()
 	var slow []*operatorConn
 	for oc := range h.operators {
 		if !oc.trySend(data) {

@@ -14,6 +14,9 @@ enum MessageType {
   TASK = 3;
   RESULT = 4;
   ERROR = 5;
+  SESSION_OPEN = 6;
+  SESSION_DATA = 7;
+  SESSION_CLOSE = 8;
 }
 
 message RegisterPayload {
@@ -60,4 +63,23 @@ message Envelope {
   MessageType type = 3;
   int64 timestamp = 4;
   bytes payload = 5;
+}
+
+// Interactive terminal sessions (additive v1 extension, capability-gated).
+message SessionOpenPayload {
+  string session_id = 1;
+  string kind = 2;
+  int32 cols = 3;
+  int32 rows = 4;
+}
+
+message SessionDataPayload {
+  string session_id = 1;
+  bytes data = 2;
+}
+
+message SessionClosePayload {
+  string session_id = 1;
+  string reason = 2;
+  int32 exit_code = 3;
 }

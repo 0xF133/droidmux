@@ -11,12 +11,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"syscall"
 )
 
 const (
-	maxFileChunkBytes = 4 * 1024 * 1024
-	maxFilePutBytes   = 8 * 1024 * 1024
+	maxFileChunkBytes    = 4 * 1024 * 1024
+	maxFilePutBytes      = 8 * 1024 * 1024
+	defaultFileListLimit = 200
+	maxFileListLimit     = 500
 )
 
 func clampFileChunk(n int) int {
@@ -181,6 +185,163 @@ func (filePutHandler) Handle(_ context.Context, params json.RawMessage) (json.Ra
 		Offset: startOffset,
 		SHA256: hex.EncodeToString(sum[:]),
 	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type fileListHandler struct{}
+
+type fileListParams struct {
+	Path  string `json:"path"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+type fileEntry struct {
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Size  int64  `json:"size"`
+	Mode  string `json:"mode"`
+	Mtime int64  `json:"mtime"`
+}
+
+type fileListResult struct {
+	Path      string      `json:"path"`
+	Entries   []fileEntry `json:"entries"`
+	Truncated bool        `json:"truncated"`
+}
+
+func cleanAbsPath(raw string) (string, error) {
+	if raw == "" || !filepath.IsAbs(raw) {
+		return "", errors.New("path must be an absolute path")
+	}
+	return filepath.Clean(raw), nil
+}
+
+func (fileListHandler) Handle(_ context.Context, params json.RawMessage) (json.RawMessage, error) {
+	var p fileListParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, errors.New(`invalid params: {"path":"/absolute/path"} required`)
+	}
+	path, err := cleanAbsPath(p.Path)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &Error{Code: "E_NOT_FOUND", Message: err.Error(), Data: json.RawMessage(`{}`)}
+		}
+		return nil, &Error{Code: "E_IO", Message: err.Error(), Data: json.RawMessage(`{}`)}
+	}
+	if !st.IsDir() {
+		return nil, &Error{Code: "E_NOT_DIR", Message: "path is not a directory", Data: json.RawMessage(`{}`)}
+	}
+	dirEntries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, &Error{Code: "E_IO", Message: err.Error(), Data: json.RawMessage(`{}`)}
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = defaultFileListLimit
+	}
+	if limit > maxFileListLimit {
+		limit = maxFileListLimit
+	}
+	entries := make([]fileEntry, 0, min(len(dirEntries), limit))
+	for _, de := range dirEntries {
+		info, ierr := de.Info()
+		if ierr != nil {
+			continue
+		}
+		kind := "other"
+		switch {
+		case de.Type()&os.ModeSymlink != 0:
+			kind = "link"
+		case de.IsDir():
+			kind = "dir"
+		case de.Type().IsRegular():
+			kind = "file"
+		}
+		mtime := info.ModTime().Unix()
+		if mtime < 0 {
+			mtime = 0
+		}
+		entries = append(entries, fileEntry{
+			Name:  de.Name(),
+			Kind:  kind,
+			Size:  info.Size(),
+			Mode:  fmt.Sprintf("%04o", info.Mode().Perm()),
+			Mtime: mtime,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		di, dj := entries[i].Kind == "dir", entries[j].Kind == "dir"
+		if di != dj {
+			return di
+		}
+		return entries[i].Name < entries[j].Name
+	})
+	truncated := false
+	if len(entries) > limit {
+		entries = entries[:limit]
+		truncated = true
+	}
+	out, err := json.Marshal(fileListResult{Path: path, Entries: entries, Truncated: truncated})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+type fileDeleteHandler struct{}
+
+type fileDeleteParams struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive,omitempty"`
+}
+
+type fileDeleteResult struct {
+	Path    string `json:"path"`
+	Deleted bool   `json:"deleted"`
+}
+
+func (fileDeleteHandler) Handle(_ context.Context, params json.RawMessage) (json.RawMessage, error) {
+	var p fileDeleteParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, errors.New(`invalid params: {"path":"/absolute/path"} required`)
+	}
+	path, err := cleanAbsPath(p.Path)
+	if err != nil {
+		return nil, err
+	}
+	if path == string(filepath.Separator) {
+		return nil, errors.New("refusing to delete root directory")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, &Error{Code: "E_NOT_FOUND", Message: err.Error(), Data: json.RawMessage(`{}`)}
+		}
+		return nil, &Error{Code: "E_IO", Message: err.Error(), Data: json.RawMessage(`{}`)}
+	}
+	if info.IsDir() && p.Recursive {
+		if err := os.RemoveAll(path); err != nil {
+			return nil, &Error{Code: "E_IO", Message: err.Error(), Data: json.RawMessage(`{}`)}
+		}
+	} else {
+		if err := os.Remove(path); err != nil {
+			if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+				return nil, &Error{Code: "E_NOT_EMPTY", Message: "directory is not empty", Data: json.RawMessage(`{}`)}
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, &Error{Code: "E_NOT_FOUND", Message: err.Error(), Data: json.RawMessage(`{}`)}
+			}
+			return nil, &Error{Code: "E_IO", Message: err.Error(), Data: json.RawMessage(`{}`)}
+		}
+	}
+	out, err := json.Marshal(fileDeleteResult{Path: path, Deleted: true})
 	if err != nil {
 		return nil, err
 	}

@@ -95,8 +95,8 @@ func TestExecuteErrors(t *testing.T) {
 
 func TestDeviceRegistryShell(t *testing.T) {
 	r := NewDeviceRegistry()
-	if got := r.Types(); !reflect.DeepEqual(got, []string{"cancel", "echo", "file_get", "file_put", "ping", "shell"}) {
-		t.Fatalf("Types() = %v, want [cancel echo file_get file_put ping shell]", got)
+	if got := r.Types(); !reflect.DeepEqual(got, []string{"cancel", "echo", "file_delete", "file_get", "file_list", "file_put", "ping", "shell"}) {
+		t.Fatalf("Types() = %v, want [cancel echo file_delete file_get file_list file_put ping shell]", got)
 	}
 
 	res := r.Execute(context.Background(), protocol.TaskPayload{

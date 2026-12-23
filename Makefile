@@ -1,11 +1,13 @@
 BIN := bin/droidmux-server
 MAX_BYTES := 15728640  # 15 MiB hard limit
+VERSION ?= $(shell git describe --always --dirty 2>/dev/null || echo dev)
+LDFLAGS := -s -w -buildid= -X main.version=$(VERSION)
 
-.PHONY: build size-check test generate-protocol web-build release e2e
+.PHONY: build size-check test generate-protocol web-build release e2e verify
 
 build:
 	@mkdir -p $(dir $(BIN))
-	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o $(BIN) ./server/cmd/server
+	CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="$(LDFLAGS)" -o $(BIN) ./server/cmd/server
 
 size-check: build
 	@sz=$$(stat -c %s $(BIN)); \
@@ -17,6 +19,9 @@ size-check: build
 
 test:
 	go test ./... -race
+
+verify:
+	./scripts/verify.sh
 
 generate-protocol:
 	go generate ./protocol

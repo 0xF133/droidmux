@@ -19,23 +19,23 @@
 
 端点：`GET /ws/tunnel`（WebSocket upgrade）。
 
-1. Client → Server 第一条 TextMessage：
+1. Client → Server 第一条 TextMessage（当前客户端发送 `version:2`）：
 
 ```json
-{"version":1,"tunnel_id":"adb-dev1","token":"shared-secret"}
+{"version":2,"tunnel_id":"adb-dev1","token":"shared-secret"}
 ```
 
-2. Server → Client 第一条 TextMessage：
+2. Server → Client 第一条 TextMessage（`version` 为协商结果）：
 
 ```json
-{"version":1,"ok":true}
+{"version":2,"ok":true}
 ```
 
-校验失败返回 `{"version":1,"ok":false,"error":"..."}` 并关闭连接：
+服务端同时接受 `version:1`（无流控的旧行为）与 `version:2`（流控），并以 `HelloAck.Version` 返回协商版本；客户端拒绝低于 1 或高于自身支持的版本。校验失败返回 `{"version":<协商或当前版本>,"ok":false,"error":"..."}` 并关闭连接：
 
 | 错误 | 条件 |
 |---|---|
-| `unsupported version` | `version != 1` |
+| `unsupported version` | `version < 1` 或 `version > 2` |
 | `tunnel_id mismatch` | 服务端配置了 `TunnelID` 且不匹配 |
 | `unauthorized` | 路由或服务端配置了 `Token` 且不匹配 |
 | `unknown tunnel_id` | 多路由模式下找不到匹配的 `tunnel_id` |
@@ -60,7 +60,7 @@
 | 3 | `CLOSE` | 双向 | 关闭并移除该 stream |
 
 - 非法帧（长度不足、未知 type、payload > 1 MiB）视为协议错误并断开 WS。
-- 不做应用层流控/TTL/校验，依赖 TCP/WebSocket 保证完整性；单 WS 读循环同步写本地 TCP，大流量并发时存在队头阻塞，列为后续优化项。
+- v2 使用每流信用窗口与独立写 goroutine 实现流控/背压（见上）；v1 保留原有无流控行为仅作兼容。
 
 ## 4. 状态与重连
 
@@ -68,7 +68,7 @@
 - Client：收到 `OPEN` → `net.DialTimeout(TargetAddr, 默认 5s)` → 登记 stream → pump 目标连接 → `DATA/CLOSE`；收到 `DATA` 写入本地目标连接；`CLOSE`/写失败关闭 stream。
 - WS 断开：任一端关闭全部 stream 与本地 TCP 连接；Client 使用 `internal/backoff` 指数退避重连（1s→2s→…→300s 封顶），连续 5 次失败进入静默降级（仅记录一次日志，仍按上限重试）。
 - Keepalive：WebSocket Ping/Pong（Ping 30s，Pong 等待 60s）；读写超时触发清理与重连。
-- 已知限制（本阶段）：无 TLS/WSS（生产需在服务端启用 TLS 或前置 TLS 反代）、仅共享/每路由令牌校验、每条路由单活跃隧道、无流控/多路优先级。
+- 已知限制：仅共享/每路由令牌校验、每条路由单活跃隧道、不做半关闭（任一方向结束即双向关闭）、v2 多流共享同一 WebSocket 但通过信用窗口与有界队列避免队头阻塞；TLS 由服务端 `-tls-cert/-tls-key` 或前置反代提供。
 
 ## 5. FRP 配置模板（备选方案）
 
@@ -104,9 +104,9 @@ remotePort = 15555
 | 维度 | 自研 `internal/tunnel` | FRP |
 |---|---|---|
 | 依赖与体积 | 仅复用现有 `gorilla/websocket`，随项目构建 | 需额外部署 `frps`/`frpc` 二进制（数 MB～十几 MB） |
-| 多路复用 | 单 WS 连接 + 自研 OPEN/DATA/CLOSE 帧 | 成熟多路复用与连接池 |
+| 多路复用 | 单 WS 连接 + 自研 OPEN/DATA/CLOSE/WINDOW 帧，v2 每流信用窗口 | 成熟多路复用与连接池 |
 | TLS/认证 | 当前无 TLS，仅可选共享 token | 支持 TLS、token/OIDC 等 |
-| 流控/稳定性 | 无应用层流控，最小实现 | 成熟流控、重连、监控、多代理路由 |
+| 流控/稳定性 | v2 每流信用窗口与背压，v1 保留兼容 | 成熟流控、重连、监控、多代理路由 |
 | 可观测性 | 仅 slog 日志 | dashboard/metrics/日志完善 |
 | 与项目契合 | 代码可控、可嵌入、零新依赖，重连语义与项目一致 | 需额外进程与配置管理 |
 | 适用场景 | 当前阶段最小闭环、实验/内嵌 | 需要成熟运维、多隧道/多端口、TLS 的生产环境 |

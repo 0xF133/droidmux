@@ -28,8 +28,8 @@ type serverSession struct {
 	closeOnce sync.Once
 }
 
-func newServerSession(conn *websocket.Conn) *serverSession {
-	return &serverSession{mux: newStreamMux(conn), done: make(chan struct{})}
+func newServerSession(conn *websocket.Conn, version int, log *slog.Logger) *serverSession {
+	return &serverSession{mux: newStreamMux(conn, version, log), done: make(chan struct{})}
 }
 
 func (s *serverSession) close() {
@@ -181,22 +181,27 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if route == nil && len(s.routes) == 1 {
 		route = s.routes[0]
 	}
+	negotiated := NegotiateVersion(hello.Version)
+	ackVersion := negotiated
+	if ackVersion == 0 {
+		ackVersion = Version
+	}
 	if route == nil {
-		_ = writeJSONText(conn, HelloAck{Version: Version, OK: false, Error: "unknown tunnel_id"})
+		_ = writeJSONText(conn, HelloAck{Version: ackVersion, OK: false, Error: "unknown tunnel_id"})
 		_ = conn.Close()
 		return
 	}
 	if reason := route.validateHello(hello); reason != "" {
-		_ = writeJSONText(conn, HelloAck{Version: Version, OK: false, Error: reason})
+		_ = writeJSONText(conn, HelloAck{Version: ackVersion, OK: false, Error: reason})
 		_ = conn.Close()
 		return
 	}
-	if err := writeJSONText(conn, HelloAck{Version: Version, OK: true}); err != nil {
+	if err := writeJSONText(conn, HelloAck{Version: negotiated, OK: true}); err != nil {
 		_ = conn.Close()
 		return
 	}
 
-	sess := newServerSession(conn)
+	sess := newServerSession(conn, negotiated, s.log)
 	route.mu.Lock()
 	old := route.active
 	route.active = sess
@@ -225,15 +230,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		switch frame.Type {
 		case FrameData:
-			pc := sess.mux.get(frame.StreamID)
-			if pc == nil {
-				continue
-			}
-			if _, err := pc.Write(frame.Payload); err != nil {
-				sess.mux.closeStream(frame.StreamID)
-			}
+			sess.mux.deliver(frame.StreamID, frame.Payload)
 		case FrameClose:
-			sess.mux.closeStream(frame.StreamID)
+			sess.mux.closeStream(frame.StreamID, false)
+		case FrameWindow:
+			sess.mux.addCredit(frame.StreamID, frame.Payload)
 		case FrameOpen:
 			s.log.Warn("ignoring OPEN frame from tunnel client")
 		}

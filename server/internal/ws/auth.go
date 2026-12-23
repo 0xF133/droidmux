@@ -20,12 +20,14 @@ const (
 	permTask
 	permBroadcast
 	permAudit
+	permTerminal
+	permHistoryDelete
 )
 
 var rolePermissions = map[string]map[permission]bool{
 	roleViewer:   {permRead: true},
-	roleOperator: {permRead: true, permTask: true},
-	roleAdmin:    {permRead: true, permTask: true, permBroadcast: true, permAudit: true},
+	roleOperator: {permRead: true, permTask: true, permTerminal: true},
+	roleAdmin:    {permRead: true, permTask: true, permBroadcast: true, permAudit: true, permTerminal: true, permHistoryDelete: true},
 }
 
 func validRole(role string) bool {

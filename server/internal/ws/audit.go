@@ -4,21 +4,14 @@ import (
 	"net"
 	"strconv"
 	"sync"
-	"time"
+
+	"droidmux/server/internal/store"
 )
 
 const defaultAuditLimit = 500
 
 // AuditEntry is one security-relevant server action. Secrets are never stored.
-type AuditEntry struct {
-	Time     time.Time `json:"time"`
-	Actor    string    `json:"actor"`
-	Action   string    `json:"action"`
-	DeviceID string    `json:"device_id,omitempty"`
-	TaskID   string    `json:"task_id,omitempty"`
-	Remote   string    `json:"remote,omitempty"`
-	Detail   string    `json:"detail,omitempty"`
-}
+type AuditEntry = store.AuditRecord
 
 type auditLog struct {
 	mu      sync.Mutex
@@ -91,6 +84,11 @@ func (h *Hub) recordAudit(e AuditEntry) {
 		e.Time = h.now()
 	}
 	h.audit.add(e)
+	if h.hist != nil {
+		if err := h.hist.AppendAudit(e); err != nil {
+			h.log.Warn("persist audit", "err", err)
+		}
+	}
 	h.log.Info("audit",
 		"actor", e.Actor, "action", e.Action, "device_id", e.DeviceID,
 		"task_id", e.TaskID, "remote", e.Remote, "detail", e.Detail)

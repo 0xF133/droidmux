@@ -38,13 +38,14 @@ func (c *fakeClock) Now() time.Time          { return time.Unix(0, c.nanos.Load(
 func (c *fakeClock) Advance(d time.Duration) { c.nanos.Add(int64(d)) }
 
 type testEnv struct {
-	t     *testing.T
-	srv   *httptest.Server
-	hub   *Hub
-	reg   *registry.Registry
-	q     *taskqueue.Queue
-	clock *fakeClock
-	seq   atomic.Int64
+	t       *testing.T
+	srv     *httptest.Server
+	hub     *Hub
+	reg     *registry.Registry
+	q       *taskqueue.Queue
+	clock   *fakeClock
+	seq     atomic.Int64
+	devConn *websocket.Conn
 }
 
 func (e *testEnv) nextMsgID(prefix string) string {

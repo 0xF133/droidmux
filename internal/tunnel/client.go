@@ -23,8 +23,10 @@ type ClientConfig struct {
 	Token       string
 	TargetAddr  string        // local target, e.g. 127.0.0.1:5555
 	DialTimeout time.Duration // default 5s
-	Backoff     *backoff.Backoff
-	Logger      *slog.Logger
+	// helloVersion overrides the advertised subprotocol version (tests only).
+	helloVersion int
+	Backoff      *backoff.Backoff
+	Logger       *slog.Logger
 
 	dial  dialFunc
 	sleep func(ctx context.Context, d time.Duration) error
@@ -100,8 +102,12 @@ func (c *Client) Run(ctx context.Context) error {
 
 func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 	conn.SetReadLimit(MaxFrameBytes + frameHeaderSize + 1024)
+	helloVersion := c.cfg.helloVersion
+	if helloVersion == 0 {
+		helloVersion = Version
+	}
 	if err := writeJSONText(conn, Hello{
-		Version: Version, TunnelID: c.cfg.TunnelID, Token: c.cfg.Token,
+		Version: helloVersion, TunnelID: c.cfg.TunnelID, Token: c.cfg.Token,
 	}); err != nil {
 		return fmt.Errorf("send hello: %w", err)
 	}
@@ -109,14 +115,14 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 	if err := readJSONText(conn, &ack); err != nil {
 		return fmt.Errorf("read hello ack: %w", err)
 	}
-	if ack.Version != Version || !ack.OK {
+	if !ack.OK || ack.Version < MinSupportedVersion || ack.Version > Version {
 		if ack.Error != "" {
 			return fmt.Errorf("tunnel rejected: %s", ack.Error)
 		}
 		return fmt.Errorf("tunnel rejected: version=%d ok=%v", ack.Version, ack.OK)
 	}
 
-	mux := newStreamMux(conn)
+	mux := newStreamMux(conn, ack.Version, c.log)
 	sessCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -146,24 +152,23 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 		}
 		switch frame.Type {
 		case FrameOpen:
+			if mux.count() >= MaxStreams {
+				_ = mux.writeControl(FrameClose, frame.StreamID, nil)
+				continue
+			}
 			target, err := net.DialTimeout("tcp", c.cfg.TargetAddr, c.cfg.DialTimeout)
 			if err != nil {
 				c.log.Warn("tunnel target dial failed", "target", c.cfg.TargetAddr, "err", err)
-				_ = mux.writeFrame(FrameClose, frame.StreamID, nil)
+				_ = mux.writeControl(FrameClose, frame.StreamID, nil)
 				continue
 			}
-			mux.add(frame.StreamID, target)
-			go mux.pump(frame.StreamID, target, done)
+			mux.openLocal(frame.StreamID, target, false)
 		case FrameData:
-			target := mux.get(frame.StreamID)
-			if target == nil {
-				continue
-			}
-			if _, err := target.Write(frame.Payload); err != nil {
-				mux.closeStream(frame.StreamID)
-			}
+			mux.deliver(frame.StreamID, frame.Payload)
 		case FrameClose:
-			mux.closeStream(frame.StreamID)
+			mux.closeStream(frame.StreamID, false)
+		case FrameWindow:
+			mux.addCredit(frame.StreamID, frame.Payload)
 		}
 	}
 }

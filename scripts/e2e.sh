@@ -68,7 +68,8 @@ JSON
 "$TMP/droidmux-server" -addr "127.0.0.1:$C2_PORT" -psk e2e-psk -operator-token e2e-operator \
   -viewer-token e2e-viewer -device-tokens-file "$TMP/device-tokens.json" \
   -state-file "$TMP/state.json" >"$TMP/c2.log" 2>&1 &
-PIDS+=("$!")
+C2_PID=$!
+PIDS+=("$C2_PID")
 
 "$TMP/droidmux-agent" -url "ws://127.0.0.1:$C2_PORT/ws/device" -device-id e2e-device \
   -model e2e-model -android-version 14 -heartbeat 1s -psk e2e-psk \
@@ -92,6 +93,84 @@ import urllib.request
 c2_port = int(sys.argv[1])
 tun_public = int(sys.argv[2])
 base = f"http://127.0.0.1:{c2_port}"
+
+
+class MiniWS:
+    def __init__(self, path, timeout=5):
+        import base64 as _b64, os as _os
+        self.sock = socket.create_connection(("127.0.0.1", c2_port), timeout=timeout)
+        key = _b64.b64encode(_os.urandom(16)).decode()
+        req = (
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{c2_port}\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("ws handshake closed")
+            buf += chunk
+        head, self.buf = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError(f"ws handshake failed: {head.split(chr(13).encode())[0]!r}")
+
+    def _read_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("ws closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, data, opcode=2):
+        import os as _os, struct as _struct
+        mask = _os.urandom(4)
+        n = len(data)
+        header = bytes([0x80 | opcode])
+        if n < 126:
+            header += bytes([0x80 | n])
+        elif n < 65536:
+            header += bytes([0x80 | 126]) + _struct.pack(">H", n)
+        else:
+            header += bytes([0x80 | 127]) + _struct.pack(">Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.sock.sendall(header + mask + masked)
+
+    def recv_frame(self):
+        import struct as _struct
+        b = self._read_exact(2)
+        opcode = b[0] & 0x0F
+        masked = b[1] & 0x80
+        ln = b[1] & 0x7F
+        if ln == 126:
+            ln = _struct.unpack(">H", self._read_exact(2))[0]
+        elif ln == 127:
+            ln = _struct.unpack(">Q", self._read_exact(8))[0]
+        mask = self._read_exact(4) if masked else None
+        data = self._read_exact(ln)
+        if mask:
+            data = bytes(x ^ mask[i % 4] for i, x in enumerate(data))
+        return opcode, data
+
+    def recv_binary(self):
+        while True:
+            op, data = self.recv_frame()
+            if op == 9:
+                self.send(data, opcode=10)
+                continue
+            if op == 8:
+                return None
+            if op == 2:
+                return data
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
 
 
 def http_json(path, obj=None):
@@ -391,6 +470,124 @@ with urllib.request.urlopen(req, timeout=3) as resp:
 ct = http_json("/api/tasks/" + cancel_tid)
 assert ct["status"] == "cancelled", f"cancel status: {ct}"
 
+# --- File manager REST API: list, chunked upload, download, delete, audit ---
+import urllib.parse
+
+api_file = os.path.join(os.environ["TMP"], "file-api.bin")
+op_headers = {"Authorization": "Bearer e2e-operator"}
+listing = http_json("/api/devices/e2e-device/files?path=" + urllib.parse.quote(os.environ["TMP"]))
+assert any(e["name"] == "file-roundtrip.bin" for e in listing["entries"]), listing
+assert any(e["name"] == "file-roundtrip.bin" and e["kind"] == "file" for e in listing["entries"]), listing
+
+
+def raw_put(query, data):
+    req = urllib.request.Request(
+        base + "/api/devices/e2e-device/files/content?" + query,
+        data=data,
+        headers=op_headers,
+        method="PUT",
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.load(resp)
+
+
+part1 = b"A" * (400 * 1024)
+part2 = b"B" * (300 * 1024)
+up1 = raw_put("path=" + urllib.parse.quote(api_file) + "&append=0&mode=644&create_dir=1", part1)
+assert up1["size"] == len(part1), up1
+up2 = raw_put("path=" + urllib.parse.quote(api_file) + "&append=1", part2)
+assert up2["size"] == len(part1) + len(part2), up2
+
+got = b""
+offset = 0
+for _ in range(10):
+    req = urllib.request.Request(
+        base + "/api/devices/e2e-device/files/content?path=" + urllib.parse.quote(api_file)
+        + f"&offset={offset}&limit={512 * 1024}",
+        headers=op_headers,
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        chunk = resp.read()
+        eof = resp.headers.get("X-DroidMux-EOF") == "true"
+    got += chunk
+    offset += len(chunk)
+    if eof:
+        break
+assert got == part1 + part2, (len(got), len(part1) + len(part2))
+
+# Viewer can read but not write.
+viewer_list = urllib.request.Request(
+    base + "/api/devices/e2e-device/files?path=" + urllib.parse.quote(os.environ["TMP"]),
+    headers={"Authorization": "Bearer e2e-viewer"},
+)
+with urllib.request.urlopen(viewer_list, timeout=5) as resp:
+    assert resp.status == 200
+viewer_put = urllib.request.Request(
+    base + "/api/devices/e2e-device/files/content?path=" + urllib.parse.quote(api_file),
+    data=b"x",
+    headers={"Authorization": "Bearer e2e-viewer"},
+    method="PUT",
+)
+try:
+    urllib.request.urlopen(viewer_put, timeout=3)
+    raise AssertionError("viewer upload should be forbidden")
+except urllib.error.HTTPError as e:
+    assert e.code == 403, e.code
+
+req = urllib.request.Request(
+    base + "/api/devices/e2e-device/files?path=" + urllib.parse.quote(api_file),
+    headers=op_headers,
+    method="DELETE",
+)
+with urllib.request.urlopen(req, timeout=5) as resp:
+    assert json.load(resp)["deleted"] is True
+assert not os.path.exists(api_file)
+audit_files = http_json("/api/audit?action=file_upload&limit=10")
+assert audit_files["entries"], audit_files
+
+# --- Interactive terminal: open session, run a command, exit, audit ---
+term_ws = MiniWS("/ws/operator/terminal?device_id=e2e-device&token=e2e-operator&cols=120&rows=40")
+term_ws.sock.settimeout(5)
+term_ws.send(b"printf TERM-E2E\\n\n")
+term_out = b""
+deadline = time.time() + 5
+while b"TERM-E2E" not in term_out and time.time() < deadline:
+    try:
+        chunk = term_ws.recv_binary()
+    except (socket.timeout, EOFError, ConnectionResetError, OSError):
+        break
+    if chunk is None:
+        break
+    term_out += chunk
+assert b"TERM-E2E" in term_out, f"terminal output: {term_out!r}"
+term_ws.send(b"exit 3\n")
+deadline = time.time() + 5
+term_closed = False
+while time.time() < deadline:
+    try:
+        chunk = term_ws.recv_binary()
+    except (EOFError, ConnectionResetError, OSError):
+        term_closed = True
+        break
+    except socket.timeout:
+        break
+    if chunk is None:
+        term_closed = True
+        break
+term_ws.close()
+assert term_closed, "terminal did not close after exit"
+for _ in range(30):
+    if http_json("/api/audit?action=terminal_open&limit=5")["entries"]:
+        break
+    time.sleep(0.1)
+assert http_json("/api/audit?action=terminal_open&limit=5")["entries"], "terminal_open audit missing"
+for _ in range(30):
+    close_entries = http_json("/api/audit?action=terminal_close&limit=5")["entries"]
+    if close_entries:
+        break
+    time.sleep(0.1)
+assert close_entries and "exit=3" in close_entries[0]["detail"], close_entries
+
 # Supervisor: kill the supervised child, expect the supervisor to restart it and re-register.
 try:
     child = subprocess.check_output(["pgrep", "-P", str(sup.pid)], text=True).strip().split()
@@ -408,5 +605,67 @@ finally:
     sup.terminate()
     sup.wait(timeout=5)
 
-print("E2E PASSED: register/heartbeat/shell/ping/error/tunnel(4 streams)/webui/disconnect-requeue/file/stream/cancel/supervise")
+print("E2E PASSED: register/heartbeat/shell/ping/error/tunnel(4 streams)/webui/disconnect-requeue/file/stream/cancel/supervise/files/terminal")
+PY
+
+# --- Persistence across server restart: task/audit history survives and paginates ---
+kill "$C2_PID" 2>/dev/null || true
+wait "$C2_PID" 2>/dev/null || true
+
+"$TMP/droidmux-server" -addr "127.0.0.1:$C2_PORT" -psk e2e-psk -operator-token e2e-operator \
+  -viewer-token e2e-viewer -device-tokens-file "$TMP/device-tokens.json" \
+  -state-file "$TMP/state.json" >"$TMP/c2-restart.log" 2>&1 &
+PIDS+=("$!")
+
+python3 - "$C2_PORT" <<'PY'
+import json
+import sys
+import time
+import urllib.request
+
+base = f"http://127.0.0.1:{int(sys.argv[1])}"
+headers = {"Authorization": "Bearer e2e-operator"}
+
+
+def get(path):
+    req = urllib.request.Request(base + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        return json.load(resp)
+
+
+for _ in range(50):
+    try:
+        get("/api/devices")
+        break
+    except Exception:
+        time.sleep(0.1)
+else:
+    raise AssertionError("restarted server did not become ready")
+
+page1 = get("/api/tasks?limit=2")
+# Active (restored pending) tasks may be prepended to the first history page.
+assert len(page1["tasks"]) >= 2, page1
+assert page1["has_more"] is True and page1["next_cursor"], page1
+page2 = get("/api/tasks?limit=2&cursor=" + page1["next_cursor"])
+assert len(page2["tasks"]) == 2, page2
+ids1 = {t["task_id"] for t in page1["tasks"]}
+ids2 = {t["task_id"] for t in page2["tasks"]}
+assert not (ids1 & ids2), f"cursor pagination returned duplicate tasks: {page1['next_cursor']} p1={[(t['task_id'][:8], t['status'], t.get('seq')) for t in page1['tasks']]} p2={[(t['task_id'][:8], t['status'], t.get('seq')) for t in page2['tasks']]}"
+
+completed = get("/api/tasks?status=completed&limit=100")
+assert completed["tasks"] and all(t["status"] == "completed" for t in completed["tasks"]), completed
+assert all("seq" in t for t in completed["tasks"]), "history tasks missing seq"
+
+by_id = get("/api/tasks/" + page1["tasks"][0]["task_id"])
+assert by_id["task_id"] == page1["tasks"][0]["task_id"], by_id
+
+audit1 = get("/api/audit?limit=2")
+assert len(audit1["entries"]) == 2, audit1
+assert audit1["has_more"] is True and audit1["next_cursor"], audit1
+assert all(e.get("hash") for e in audit1["entries"]), "audit hash missing"
+audit2 = get("/api/audit?limit=2&cursor=" + audit1["next_cursor"])
+assert not ({e["seq"] for e in audit1["entries"]} & {e["seq"] for e in audit2["entries"]})
+filtered = get("/api/audit?action=task_create&limit=10")
+assert filtered["entries"] and all(e["action"] == "task_create" for e in filtered["entries"]), filtered
+print("E2E PASSED: persistence across restart (task/audit history, cursor pagination, filters)")
 PY

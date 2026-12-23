@@ -13,6 +13,7 @@ import (
 	"droidmux/internal/httpx"
 	"droidmux/protocol"
 	"droidmux/server/internal/registry"
+	"droidmux/server/internal/store"
 	"droidmux/server/internal/taskqueue"
 	"droidmux/server/internal/webui"
 )
@@ -33,6 +34,7 @@ const (
 type Hub struct {
 	reg      *registry.Registry
 	q        *taskqueue.Queue
+	hist     store.Store
 	log      *slog.Logger
 	now      func() time.Time
 	upgrader websocket.Upgrader
@@ -50,6 +52,15 @@ type Hub struct {
 	mu          sync.Mutex
 	deviceConns map[string]*deviceConn
 	operators   map[*operatorConn]struct{}
+	eventSeq    uint64
+
+	waitMu  sync.Mutex
+	waiters map[string]chan taskqueue.Task
+
+	terminalIdle time.Duration
+	termMu       sync.Mutex
+	termSessions map[string]*terminalSession
+	deviceTerm   map[string]string
 }
 
 type HubOption func(*Hub)
@@ -106,6 +117,25 @@ func WithDeviceTokens(tokens map[string]string) HubOption {
 	}
 }
 
+// WithTerminalIdleTimeout sets how long an idle terminal session may live
+// before being closed; 0 disables the idle timeout.
+func WithTerminalIdleTimeout(d time.Duration) HubOption {
+	return func(h *Hub) {
+		if d >= 0 {
+			h.terminalIdle = d
+		}
+	}
+}
+
+// WithStore attaches the persistence store used for task/audit history.
+func WithStore(s store.Store) HubOption {
+	return func(h *Hub) {
+		if s != nil {
+			h.hist = s
+		}
+	}
+}
+
 func WithHeartbeatTimeout(d time.Duration) HubOption {
 	return func(h *Hub) {
 		if d > 0 {
@@ -141,6 +171,10 @@ func NewHub(reg *registry.Registry, q *taskqueue.Queue, logger *slog.Logger, opt
 		deviceTokens:     make(map[string]string),
 		deviceConns:      make(map[string]*deviceConn),
 		operators:        make(map[*operatorConn]struct{}),
+		waiters:          make(map[string]chan taskqueue.Task),
+		terminalIdle:     defaultTerminalIdleTimeout,
+		termSessions:     make(map[string]*terminalSession),
+		deviceTerm:       make(map[string]string),
 		heartbeatTimeout: defaultHeartbeatTimeout,
 		timeoutGrace:     defaultTimeoutGrace,
 		replayWindow:     defaultReplayWindow,
@@ -153,17 +187,35 @@ func NewHub(reg *registry.Registry, q *taskqueue.Queue, logger *slog.Logger, opt
 	return h
 }
 
+// recordTask persists a finalized task record when history storage is enabled
+// and wakes any synchronous waiter.
+func (h *Hub) recordTask(t taskqueue.Task) {
+	h.notifyWaiter(t)
+	if h.hist == nil {
+		return
+	}
+	if err := h.hist.AppendTask(t); err != nil {
+		h.log.Warn("persist task history", "task_id", t.TaskID, "err", err)
+	}
+}
+
 // Handler returns the HTTP handler with all WebSocket and REST routes.
 func (h *Hub) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws/device", h.handleDevice)
 	mux.HandleFunc("GET /ws/operator", h.handleOperator)
+	mux.HandleFunc("GET /ws/operator/terminal", h.handleOperatorTerminal)
 	mux.HandleFunc("GET /api/devices", h.requirePermission(permRead, h.handleListDevices))
 	mux.HandleFunc("GET /api/tasks", h.requirePermission(permRead, h.handleListTasks))
+	mux.HandleFunc("DELETE /api/tasks", h.requirePermission(permHistoryDelete, h.handleClearTasks))
 	mux.HandleFunc("POST /api/tasks/broadcast", h.requirePermission(permBroadcast, h.handleBroadcastTask))
 	mux.HandleFunc("POST /api/devices/{id}/tasks", h.requirePermission(permTask, h.handleCreateTask))
 	mux.HandleFunc("GET /api/tasks/{id}", h.requirePermission(permRead, h.handleGetTask))
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", h.requirePermission(permTask, h.handleCancelTask))
+	mux.HandleFunc("GET /api/devices/{id}/files", h.requirePermission(permRead, h.handleFileList))
+	mux.HandleFunc("GET /api/devices/{id}/files/content", h.requirePermission(permRead, h.handleFileDownload))
+	mux.HandleFunc("PUT /api/devices/{id}/files/content", h.requirePermission(permTask, h.handleFileUpload))
+	mux.HandleFunc("DELETE /api/devices/{id}/files", h.requirePermission(permTask, h.handleFileDelete))
 	mux.HandleFunc("GET /api/audit", h.requirePermission(permAudit, h.handleAudit))
 	mux.Handle("GET /", webui.Handler())
 	return mux
@@ -190,6 +242,7 @@ func (h *Hub) Run(ctx context.Context, sweepInterval time.Duration) {
 func (h *Hub) sweep() {
 	for _, t := range h.q.SweepExpired(h.now()) {
 		h.log.Warn("task timed out", "task_id", t.TaskID, "device_id", t.DeviceID)
+		h.notifyWaiter(t)
 		taskCopy := t
 		h.broadcast(OperatorEvent{
 			Type:     EventTaskTimeout,
@@ -200,6 +253,7 @@ func (h *Hub) sweep() {
 	}
 	for _, t := range h.q.ReleaseStaleInFlight(h.now(), h.timeoutGrace) {
 		h.log.Warn("releasing stale timed-out task", "task_id", t.TaskID, "device_id", t.DeviceID)
+		h.recordTask(t)
 		h.dispatchNext(t.DeviceID)
 	}
 }
@@ -229,8 +283,8 @@ func (h *Hub) checkHeartbeats() {
 				// and skips the duplicate offline broadcast.
 				dc.close()
 			}
-		} else {
-			h.q.RequeueInFlight(d.DeviceID, h.now())
+		} else if released, ok := h.q.RequeueInFlight(d.DeviceID, h.now()); ok && released.Status == taskqueue.StatusTimedOut {
+			h.recordTask(released)
 		}
 	}
 }

@@ -163,6 +163,20 @@ func (h *Hub) handleDevice(w http.ResponseWriter, r *http.Request) {
 			h.handleResult(dc, deviceID, env)
 		case protocol.TypeError:
 			h.handleErrorMessage(env)
+		case protocol.TypeSessionData:
+			var p protocol.SessionDataPayload
+			if err := env.DecodePayload(&p); err != nil {
+				h.log.Warn("invalid session_data payload", "err", err)
+				continue
+			}
+			h.handleDeviceSessionData(deviceID, p)
+		case protocol.TypeSessionClose:
+			var p protocol.SessionClosePayload
+			if err := env.DecodePayload(&p); err != nil {
+				h.log.Warn("invalid session_close payload", "err", err)
+				continue
+			}
+			h.handleDeviceSessionClose(deviceID, p)
 		default:
 			h.log.Warn("ignoring unexpected device message type", "device_id", deviceID, "type", env.Type)
 		}
@@ -177,10 +191,14 @@ func (h *Hub) cleanupDevice(dc *deviceConn, deviceID *string) {
 	}
 	h.mu.Unlock()
 
+	h.closeTerminalsForConn(dc, "device disconnected")
 	dc.close()
 	if current {
-		if h.q.RequeueInFlight(*deviceID, h.now()) {
+		if released, ok := h.q.RequeueInFlight(*deviceID, h.now()); ok {
 			h.log.Info("requeued in-flight task after disconnect", "device_id", *deviceID)
+			if released.Status == taskqueue.StatusTimedOut {
+				h.recordTask(released)
+			}
 		}
 		if d, ok := h.reg.SetOfflineIfOnline(*deviceID); ok {
 			h.recordAudit(AuditEntry{Actor: "device", Action: "device_offline", DeviceID: d.DeviceID, Remote: dc.remote, Detail: "disconnect"})
@@ -215,7 +233,9 @@ func (h *Hub) handleRegister(dc *deviceConn, deviceID *string, env *protocol.Env
 	h.attachDevice(*deviceID, dc)
 	// A reconnecting device might have an in-flight task from its previous
 	// connection; put it back to pending so this connection can run it.
-	h.q.RequeueInFlight(*deviceID, h.now())
+	if released, ok := h.q.RequeueInFlight(*deviceID, h.now()); ok && released.Status == taskqueue.StatusTimedOut {
+		h.recordTask(released)
+	}
 	d := h.reg.Register(p, h.now())
 	h.log.Info("device registered", "device_id", d.DeviceID, "model", d.Model)
 	h.recordAudit(AuditEntry{
@@ -280,6 +300,9 @@ func (h *Hub) handleResult(dc *deviceConn, deviceID string, env *protocol.Envelo
 		return
 	}
 	t, ok := h.q.Complete(p, h.now())
+	if ok && t.Status.Terminal() {
+		h.recordTask(t)
+	}
 	if !ok {
 		// Duplicate or late result for a terminal task: acknowledge idempotently.
 		switch t0.Status {
@@ -312,6 +335,9 @@ func (h *Hub) handleErrorMessage(env *protocol.Envelope) {
 		return
 	}
 	if t, ok := h.q.FailByMsgID(p.RelatedMsgId, p.Code, p.MessageText, h.now()); ok {
+		if t.Status.Terminal() {
+			h.recordTask(t)
+		}
 		h.dispatchNext(t.DeviceID)
 	}
 }
@@ -353,7 +379,9 @@ func (h *Hub) dispatchNext(deviceID string) {
 	})
 	if err != nil {
 		h.log.Error("marshal task payload", "task_id", task.TaskID, "err", err)
-		h.q.FailDispatch(task.TaskID, "E_MARSHAL", err.Error(), now)
+		if failed, ok := h.q.FailDispatch(task.TaskID, "E_MARSHAL", err.Error(), now); ok && failed.Status.Terminal() {
+			h.recordTask(failed)
+		}
 		return
 	}
 	env := &protocol.Envelope{
@@ -365,7 +393,9 @@ func (h *Hub) dispatchNext(deviceID string) {
 	}
 	if err := dc.writeEnvelope(env); err != nil {
 		h.log.Warn("dispatch write failed", "device_id", deviceID, "task_id", task.TaskID, "err", err)
-		h.q.FailDispatch(task.TaskID, "E_DISPATCH", err.Error(), now)
+		if failed, ok := h.q.FailDispatch(task.TaskID, "E_DISPATCH", err.Error(), now); ok && failed.Status.Terminal() {
+			h.recordTask(failed)
+		}
 		dc.close()
 		return
 	}

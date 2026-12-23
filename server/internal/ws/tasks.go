@@ -3,10 +3,14 @@ package ws
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
+	"time"
 
+	"droidmux/server/internal/store"
 	"droidmux/server/internal/taskqueue"
 )
 
@@ -139,22 +143,103 @@ func (h *Hub) handleBroadcastTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks, "skipped": skipped})
 }
 
+func parseLimit(raw string, def, max int) int {
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+func parseTimeRange(r *http.Request) (time.Time, time.Time, error) {
+	parse := func(raw string) (time.Time, error) {
+		if raw == "" {
+			return time.Time{}, nil
+		}
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return t, nil
+		}
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return time.Unix(sec, 0), nil
+		}
+		return time.Time{}, errors.New("invalid time parameter")
+	}
+	from, err := parse(r.URL.Query().Get("from"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	to, err := parse(r.URL.Query().Get("to"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return from, to, nil
+}
+
 func (h *Hub) handleListTasks(w http.ResponseWriter, r *http.Request) {
-	deviceID := r.URL.Query().Get("device_id")
-	limit := defaultTaskHistoryLimit
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			limit = min(n, maxTaskHistoryLimit)
-		}
+	q := r.URL.Query()
+	from, to, err := parseTimeRange(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	all := h.q.List()
-	tasks := make([]taskqueue.Task, 0, limit)
-	for i := len(all) - 1; i >= 0 && len(tasks) < limit; i-- {
-		if deviceID == "" || all[i].DeviceID == deviceID {
-			tasks = append(tasks, all[i])
-		}
+	query := store.TaskQuery{
+		DeviceID: q.Get("device_id"),
+		TaskType: q.Get("task_type"),
+		Status:   q.Get("status"),
+		From:     from,
+		To:       to,
+		Cursor:   q.Get("cursor"),
+		Limit:    parseLimit(q.Get("limit"), store.DefaultTaskLimit, store.MaxTaskLimit),
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks})
+	if h.hist == nil {
+		// No persistence configured: serve the in-memory task window.
+		all := h.q.List()
+		tasks := make([]taskqueue.Task, 0, query.Limit)
+		for i := len(all) - 1; i >= 0 && len(tasks) < query.Limit; i-- {
+			if store.MatchTask(all[i], query) {
+				tasks = append(tasks, all[i])
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tasks": tasks, "next_cursor": "", "has_more": false})
+		return
+	}
+	page, err := h.hist.QueryTasks(query)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidCursor) {
+			writeJSONError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "history query failed")
+		return
+	}
+	tasks := page.Tasks
+	if query.Cursor == "" {
+		// Active (non-terminal) tasks live in memory; show them first on the
+		// first page, then continue with persisted history.
+		active := make([]taskqueue.Task, 0)
+		for _, t := range h.q.ActiveTasks() {
+			if store.MatchTask(t, query) {
+				active = append(active, t)
+			}
+		}
+		sort.Slice(active, func(i, j int) bool {
+			ti, tj := store.TaskTime(active[i]), store.TaskTime(active[j])
+			if !ti.Equal(tj) {
+				return ti.After(tj)
+			}
+			return active[i].TaskID > active[j].TaskID
+		})
+		tasks = append(active, page.Tasks...)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"tasks": tasks, "next_cursor": page.NextCursor, "has_more": page.HasMore,
+	})
 }
 
 // handleCancelTask cancels a pending or in-flight task. When the task is
@@ -164,20 +249,42 @@ func (h *Hub) handleListTasks(w http.ResponseWriter, r *http.Request) {
 func (h *Hub) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 	t0, ok := h.q.Get(r.PathValue("id"))
 	if !ok {
+		if h.hist != nil {
+			if page, err := h.hist.QueryTasks(store.TaskQuery{TaskID: r.PathValue("id"), Limit: 1}); err == nil && len(page.Tasks) > 0 {
+				writeJSONError(w, http.StatusConflict, "task is already terminal")
+				return
+			}
+		}
 		writeJSONError(w, http.StatusNotFound, "task not found")
 		return
 	}
-	wasActive := t0.Status == taskqueue.StatusDispatched || t0.Status == taskqueue.StatusTimedOut
-	t, ok := h.q.Cancel(t0.TaskID, h.now())
+	_ = t0
+	t, ok := h.cancelTaskInternal(r.PathValue("id"))
 	if !ok {
 		writeJSONError(w, http.StatusConflict, "task is already terminal")
 		return
 	}
-	taskCopy := t
 	h.recordAudit(AuditEntry{
 		Actor: roleFrom(r), Action: "task_cancel", DeviceID: t.DeviceID, TaskID: t.TaskID,
 		Remote: remoteHost(r.RemoteAddr),
 	})
+	writeJSON(w, http.StatusOK, t)
+}
+
+// cancelTaskInternal cancels a pending or in-flight task, records it, and
+// notifies the device when the task was active. It returns the cancelled task.
+func (h *Hub) cancelTaskInternal(taskID string) (taskqueue.Task, bool) {
+	t0, ok := h.q.Get(taskID)
+	if !ok {
+		return taskqueue.Task{}, false
+	}
+	wasActive := t0.Status == taskqueue.StatusDispatched || t0.Status == taskqueue.StatusTimedOut
+	t, ok := h.q.Cancel(t0.TaskID, h.now())
+	if !ok {
+		return taskqueue.Task{}, false
+	}
+	h.recordTask(t)
+	taskCopy := t
 	h.broadcast(OperatorEvent{
 		Type:     EventTaskCancelled,
 		DeviceID: t.DeviceID,
@@ -191,11 +298,34 @@ func (h *Hub) handleCancelTask(w http.ResponseWriter, r *http.Request) {
 		}
 		h.dispatchNext(t.DeviceID)
 	}
-	writeJSON(w, http.StatusOK, taskCopy)
+	return taskCopy, true
+}
+
+func (h *Hub) handleClearTasks(w http.ResponseWriter, r *http.Request) {
+	deviceID := r.URL.Query().Get("device_id")
+	if h.hist != nil {
+		if err := h.hist.ClearTasks(deviceID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "clear task history failed")
+			return
+		}
+	}
+	h.q.ClearTerminal(deviceID)
+	h.recordAudit(AuditEntry{
+		Actor: roleFrom(r), Action: "task_history_clear", DeviceID: deviceID,
+		Remote: remoteHost(r.RemoteAddr),
+	})
+	h.broadcast(OperatorEvent{Type: EventTaskHistoryCleared, DeviceID: deviceID})
+	writeJSON(w, http.StatusOK, map[string]any{"cleared": true, "device_id": deviceID})
 }
 
 func (h *Hub) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	t, ok := h.q.Get(r.PathValue("id"))
+	if !ok && h.hist != nil {
+		if page, err := h.hist.QueryTasks(store.TaskQuery{TaskID: r.PathValue("id"), Limit: 1}); err == nil && len(page.Tasks) > 0 {
+			writeJSON(w, http.StatusOK, page.Tasks[0])
+			return
+		}
+	}
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, "task not found")
 		return
@@ -204,8 +334,45 @@ func (h *Hub) handleGetTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) handleAudit(w http.ResponseWriter, r *http.Request) {
-	limit := parseAuditLimit(r.URL.Query().Get("limit"))
-	writeJSON(w, http.StatusOK, map[string]any{"entries": h.audit.list(limit)})
+	q := r.URL.Query()
+	from, to, err := parseTimeRange(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	limit := parseLimit(q.Get("limit"), 200, 500)
+	query := store.AuditQuery{
+		Actor:    q.Get("actor"),
+		Action:   q.Get("action"),
+		DeviceID: q.Get("device_id"),
+		From:     from,
+		To:       to,
+		Cursor:   q.Get("cursor"),
+		Limit:    limit,
+	}
+	if h.hist == nil {
+		entries := h.audit.list(limit)
+		filtered := make([]store.AuditRecord, 0, len(entries))
+		for _, e := range entries {
+			if store.MatchAudit(e, query) {
+				filtered = append(filtered, e)
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"entries": filtered, "next_cursor": "", "has_more": false})
+		return
+	}
+	page, err := h.hist.QueryAudit(query)
+	if err != nil {
+		if errors.Is(err, store.ErrInvalidCursor) {
+			writeJSONError(w, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "audit query failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": page.Entries, "next_cursor": page.NextCursor, "has_more": page.HasMore,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

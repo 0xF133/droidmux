@@ -76,7 +76,8 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleRelease
 - 手动填写的配对信息优先于自动采集，便于排障；重新触发流程会自动丢弃上一轮自动填充的过期字段。
 - agent 参数含 PSK/Token，位于 shell 进程命令行，对同设备 shell 用户可见（与既有部署方式一致）。
 - 严格模式要求 `wss://`、PSK、Device Token；PSK 支持逗号分隔多密钥以配合服务端滚动轮换（见 `docs/security.md`）。
-- Release APK 的 R8 裁剪已通过构建与 lint，但尚未在真机回归；真机端到端验证使用的是 Debug APK。
+- Release APK 经 R8 裁剪并通过外部 keystore 签名配置（`DROIDMUX_SIGNING_PROPERTIES` 或 `entry-app/signing.properties`；未配置时输出未签名包）构建；v2 签名 Release 已在 OPPO PCLM50 真机完成端到端回归。
+- 部署成功后会调用 `ServiceAccessibilityControl.disable()`；若系统正在重连无障碍服务（实例暂未就绪）会先等待最多 3 秒再调用 `disableSelf()`，避免误回滚已成功启动的 agent。
 
 ## 真机验证记录
 
@@ -90,5 +91,6 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleRelease
 
 ### OPPO PCLM50 / Android 12 / ColorOS V12.1（无 root）
 - 手动流程：配对、部署、C2 `shell id`（`uid=2000(shell)`）、同进程隧道转发、supervisor 重启恢复全部通过。
+- **签名 Release 回归**（外部临时 keystore 签名、`apksigner verify` v2 通过、`adb install` 全新安装）：无障碍读取配对码/端点 → Kadb 配对/连接 → `Deployer` 写入/校验/启动 → 部署成功后无障碍自动关闭 → C2 在线并执行 `shell id`（`uid=2000(shell)`）/`echo` → 隧道公网端口转发到手机本地 `nc` 回显成功；杀掉 supervisor 子进程后自动拉起并重新注册；开启「开机自动恢复」后 `adb reboot`，解锁后自动重新部署，C2 与隧道恢复在线，`shell` 与隧道转发均再次验证通过。测试中暴露并修复了无障碍服务重连窗口导致 `disableSelf()` 失败并回滚已部署 agent 的问题（增加等待重试）。
 - 自动恢复：`adb reboot` 后无障碍常驻触发 `RecoveryController`，自动导航 ColorOS 开发者选项至无线调试、开启开关并处理 SystemUI 授权弹窗；通过已持久化主机密钥免配对直连并成功部署，C2 与隧道恢复在线。
 - 实测发现：ColorOS 无 WirelessDebugging QS tile 组件、需确认弹窗与开启通知权限；手机时钟比宿主快 23 分钟，需设置 `Replay window=1h`（或同步 NTP）避免重放窗口拒收。

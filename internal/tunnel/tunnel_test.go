@@ -471,3 +471,85 @@ func TestMultiRouteForwarding(t *testing.T) {
 		t.Errorf("unknown route ack = %+v, want unknown tunnel_id", ack2)
 	}
 }
+
+func TestWindowCodec(t *testing.T) {
+	buf := EncodeWindow(123456)
+	got, err := DecodeWindow(buf)
+	if err != nil || got != 123456 {
+		t.Fatalf("DecodeWindow = %d, %v", got, err)
+	}
+	if _, err := DecodeWindow([]byte{1, 2}); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("short window err = %v", err)
+	}
+	if _, err := DecodeWindow(EncodeWindow(0)); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("zero window err = %v", err)
+	}
+	if NegotiateVersion(1) != 1 || NegotiateVersion(2) != 2 || NegotiateVersion(0) != 0 || NegotiateVersion(3) != 0 {
+		t.Fatal("NegotiateVersion mismatch")
+	}
+}
+
+func TestLegacyV1ClientForwarding(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	tt := startTunnelServer(t, ServerConfig{Token: "secret", TunnelID: "adb-1"})
+	startTunnelClient(t, ClientConfig{
+		ServerURL: tt.wsURL(), TunnelID: "adb-1", Token: "secret",
+		TargetAddr: echoAddr, helloVersion: 1,
+	})
+	public := tt.srv.PublicAddr().String()
+	waitForward(t, public)
+	payload := bytes.Repeat([]byte("legacy"), 64*1024) // 384 KiB
+	if err := echoRoundTrip(public, payload); err != nil {
+		t.Fatalf("v1 echo: %v", err)
+	}
+}
+
+func TestFlowControlLargeRoundTrip(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	tt := startTunnelServer(t, ServerConfig{Token: "secret", TunnelID: "adb-1"})
+	startTunnelClient(t, ClientConfig{
+		ServerURL: tt.wsURL(), TunnelID: "adb-1", Token: "secret", TargetAddr: echoAddr,
+	})
+	public := tt.srv.PublicAddr().String()
+	waitForward(t, public)
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 64*1024) // 1 MiB > window
+	if err := echoRoundTrip(public, payload); err != nil {
+		t.Fatalf("large echo: %v", err)
+	}
+}
+
+func TestSlowConsumerDoesNotBlockOtherStreams(t *testing.T) {
+	echoAddr := startEchoServer(t)
+	tt := startTunnelServer(t, ServerConfig{Token: "secret", TunnelID: "adb-1"})
+	startTunnelClient(t, ClientConfig{
+		ServerURL: tt.wsURL(), TunnelID: "adb-1", Token: "secret", TargetAddr: echoAddr,
+	})
+	public := tt.srv.PublicAddr().String()
+	waitForward(t, public)
+
+	slow, err := net.DialTimeout("tcp", public, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer slow.Close()
+	go func() {
+		_ = slow.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, _ = slow.Write(bytes.Repeat([]byte("s"), 4<<20))
+	}()
+	time.Sleep(200 * time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() { done <- echoRoundTrip(public, []byte("fast-stream")) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("fast stream blocked by slow consumer: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("fast stream did not complete while slow stream was blocked")
+	}
+	_ = slow.Close()
+	if err := echoRoundTrip(public, []byte("after-close")); err != nil {
+		t.Fatalf("forwarding after slow close: %v", err)
+	}
+}

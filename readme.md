@@ -314,9 +314,9 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 │  internal/ws: /ws/device、/ws/operator、/api/devices、         │
 │    /api/tasks、/api/tasks/broadcast、静态 WebUI               │
 │  internal/registry（设备表）、internal/taskqueue（每设备串行） │
-│  internal/state（JSON 持久化）、internal/webui、internal/id    │
+│  internal/store（热快照+JSONL 历史）、internal/webui、internal/id │
 └───────────────┬──────────────────────────────┬───────────────┘
-                │ /ws/device（Fory 二进制/AES-GCM）│ /ws/tunnel（可选独立进程）
+                │ /ws/device（Fory 二进制/AES-GCM）│ /ws/tunnel（v2 流控，兼容 v1）
 ┌───────────────┴──────────────┐   ┌───────────┴───────────────┐
 │ L2 Agent + 可选 L3隧道         │   │ L3 独立隧道（兼容保留）    │
 │ agent/cmd/agent（supervisor）  │   │ agent/cmd/tunnel          │
@@ -341,37 +341,42 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false \
 | 协议契约 | `protocol/protocol.fdl` | **FDL**（Apache Fory Definition Language） | `fory-compiler 1.7.8` 生成 `protocol/droidmux_protocol.go`；`go generate ./protocol` 重新生成 |
 | 协议实现 | `protocol/*.go` | **Go** | Fory v1.7.8 Xlang binary；`crypto/aes`+`cipher` 实现 AES-256-GCM；`encoding/json` 提供 ResultPayload JSON 视图 |
 | C2 控制器 | `server/cmd/server`、`server/internal/*` | **Go**（stdlib `net/http`） | `gorilla/websocket v1.5.3`；`go:embed` 嵌入 WebUI；JSON 状态文件 |
-| Agent | `agent/cmd/agent`、`agent/internal/c2client`、`agent/internal/executor` | **Go** | 静态编译（`CGO_ENABLED=0`）；`shell` 执行器调用 `/system/bin/sh -c` |
+| Agent | `agent/cmd/agent`、`agent/internal/c2client`、`agent/internal/executor`、`agent/internal/terminal` | **Go** | 静态编译（`CGO_ENABLED=0`）；`shell` 执行器调用 `/system/bin/sh -c`；文件 list/delete 任务；交互终端会话（纯 Go PTY，`terminal` 能力） |
 | 反向隧道 | `internal/tunnel/`、`agent/cmd/tunnel`、`server/cmd/tunnel` | **Go** | 自研 WebSocket 多路复用（5 字节帧头 `type+stream_id`），无新增依赖 |
-| 共享工具 | `internal/backoff/`、`server/internal/id/`、`server/internal/state/` | **Go** | 退避状态机、UUIDv4、JSON 原子持久化 |
+| 共享工具 | `internal/backoff/`、`server/internal/id/`、`server/internal/store/` | **Go** | 退避状态机、UUIDv4、热快照原子持久化 + 分段时间日志（任务/审计哈希链） |
 | 入口应用/部署逻辑 | `entry-app/app/src/main/java/com/droidmux/entry/*.kt` | **Kotlin**（Android，AGP 9.4.1，KGP 2.4.20） | 最小原生 View（无 AndroidX/Compose）+ 无障碍服务 + `DeployFlow`（Kadb 2.1.5 / kadb-mdns 2.1.4）；`Deployer` 接口注入 `Shell`/`AccessibilityControl`；JUnit 单元测试；Release 启用 R8/资源裁剪 |
-| WebUI | `server/web/src/App.svelte`、`app.css` | **Svelte 4 + JavaScript + CSS** | Vite 5 构建；无 UI 库/图标字体；产物约 24KB（JS gzip ~8KB） |
+| WebUI | `server/web/src/App.svelte`、`components/*`、`lib/*`、`app.css` | **Svelte 4 + JavaScript + CSS** | Vite 5 构建；无 UI 库/图标字体；任务/文件/终端/审计面板；产物约 60KB（JS gzip ~20KB） |
 | 构建脚本 | `Makefile` | **Make** | `build`/`size-check`/`release`/`web-build`/`test`/`e2e`/`generate-protocol` |
 | 集成测试 | `scripts/e2e.sh` | **Bash + Python 3** | Python 内嵌 echo 服务与断言脚本 |
-| 文档 | `readme.md`、`docs/*.md` | **Markdown** | 部署清单、隧道协议/FRP 对比、Deployer 时序 |
+| 文档 | `readme.md`、`docs/*.md` | **Markdown** | 架构设计（`docs/architecture.md`）、部署清单、隧道协议/FRP 对比、Deployer 时序 |
 
 ### 9.4 协议与安全要点
 
-- 信封字段：`version / msg_id / type / timestamp / payload`；五类消息 `register/heartbeat/task/result/error`。
+- 信封字段：`version / msg_id / type / timestamp / payload`；基础五类消息 `register/heartbeat/task/result/error`，另含加法式、能力协商的会话消息 `session_open/session_data/session_close`（仅对声明 `terminal` 能力的设备使用，旧对端按未知类型忽略）。
 - 可选载荷加密（`-psk` / `DROIDMUX_PSK`）：`payload = nonce(12B) || AES-256-GCM(ciphertext+tag)`，AAD 绑定 `version|msg_id|type|timestamp`；`-psk` 支持逗号分隔多密钥（首个为加密主密钥，其余仅解密）实现滚动轮换；未配置时回退明文并告警。
 - 重放防护：服务端与 agent `-replay-window`（默认 5m）对 `msg_id` + `timestamp` 做窗口内去重与过期检查，违规丢弃并审计（有界 4096 条内存）。
-- RBAC：`admin` / `operator` / `viewer` 三级角色（`-rbac-file` JSON `token->role`，兼容 `-operator-token`/`-viewer-token`）；`operator` 可单设备下发/取消，`admin` 额外可群发与查看审计。
-- 审计日志：有界 500 条环形缓冲并镜像结构化 slog；`GET /api/audit?limit=`（admin only）。
+- RBAC：`admin` / `operator` / `viewer` 三级角色（`-rbac-file` JSON `token->role`，兼容 `-operator-token`/`-viewer-token`）；`viewer` 只读（含列目录/下载），`operator` 可单设备下发/取消、上传/删除文件与交互终端，`admin` 额外可群发与查看审计。
+- 审计日志：有界 500 条环形缓冲 + 持久化哈希链 JSONL（见持久化）；`GET /api/audit`（admin only）支持过滤/游标分页；动作含文件与终端操作（不记录文件/终端内容）。
 - Fail-closed：服务端/agent/隧道支持 `-strict` / `DROIDMUX_STRICT=1`，缺失 TLS、PSK、token、device tokens 或重放窗口时拒绝启动。详见 `docs/security.md`。
 - 每设备凭据：`RegisterPayload.device_token` + 服务端 `-device-tokens-file`（JSON 映射）；agent `-device-token`。
 - Operator 鉴权：`-operator-token`（admin：读写/群发）与 `-viewer-token`（只读 GET/operator WS）；REST 用 `Authorization: Bearer`，operator WS 用 `?token=`；未配置时关闭并告警。
 - TLS：C2 服务端与隧道服务端均支持 `-tls-cert/-tls-key`（HTTPS/WSS）；WebSocket Origin 收紧为同源。
-- 持久化：`-state-file` 每 2s 及退出时原子落盘；重启后设备离线恢复、pending 任务保留、dispatched 标记失败，任务历史可查。
+- 持久化：`-state-file` 每 2s 及退出时原子落盘热状态（设备 + 未终态任务）；`-history-dir`（默认同目录）写分段 JSONL：任务终态只记一次、审计立即 fsync 且带 sha256 哈希链；崩溃容错（截断尾部半行/忽略损坏行/按 8 MiB×5 段滚动保留）；重启后 pending 恢复、dispatched 回 pending、陈旧快照任务以历史为准不重复执行；任务/审计支持过滤与游标分页（`next_cursor`/`has_more`）。
+- Operator 事件带单调 `seq`；`snapshot` 携带当前 `seq`，WebUI 检测缺口后通过 REST 重新对齐设备与任务；慢客户端仍断开重连。
+- 隧道 v2：握手协商版本（服务端兼容 v1），每流每方向 256 KiB 信用窗口 + `WINDOW` 帧、每流有界队列与独立写 goroutine、控制帧优先、单帧 ≤64 KiB、最多 256 流/会话；慢流不阻塞其他流。
 - 任务模型：每设备同时 1 个在途任务，不同设备并行；支持单设备下发与 `POST /api/tasks/broadcast` 按设备列表/能力过滤群发。
-- 任务类型（device registry）：`shell`（params 支持 `stdin`、`stream:true` 增量回传 partial RESULT）、`file_get`（offset/max_bytes 分块读 + sha256）、`file_put`（base64、append/mode/create_dir）、`cancel`（params `{"target_task_id":"..."}` 中止运行中任务）；`POST /api/tasks/{id}/cancel` 取消 pending/dispatched/timed_out 任务并释放设备槽位，dispatched 时自动下发 `cancel` 任务并优先派发。
+- 任务类型（device registry）：`shell`（params 支持 `stdin`、`stream:true` 增量回传 partial RESULT）、`file_get`（offset/max_bytes 分块读 + sha256）、`file_put`（base64、append/mode/create_dir）、`file_list`（绝对路径列目录，排序/截断/错误码）、`file_delete`（文件/软链/空目录；`recursive` 递归，拒绝删除根目录）、`cancel`（params `{"target_task_id":"..."}` 中止运行中任务）；`POST /api/tasks/{id}/cancel` 取消 pending/dispatched/timed_out 任务并释放设备槽位，dispatched 时自动下发 `cancel` 任务并优先派发。
+- 任务历史清理：`DELETE /api/tasks?device_id=`（仅 admin）压缩重写任务历史日志，保留活跃任务与 `seq` 单调性，同时清理内存终态记录并审计 `task_history_clear`；WebUI 任务面板提供「清空历史」按钮（注意文件浏览等文件操作也会产生 `file_list` 等任务记录）。
+- 文件管理 REST：`GET /api/devices/{id}/files`（列目录）、`GET/PUT /api/devices/{id}/files/content`（512 KiB 分块下载/上传，下载响应头 `X-DroidMux-Size/Offset/EOF/SHA256`）、`DELETE /api/devices/{id}/files`（`path`/`recursive`）；复用任务队列与同步等待器（超时/取消自动中止并清理），失败尝试也记审计。
+- 交互终端：`GET /ws/operator/terminal?device_id=&token=&cols=&rows=`（operator/admin，每设备 1 会话），二进制帧桥接设备 `session_data`；agent 独立会话引擎（PTY 优先、管道回退、会话上限 1、关闭发 SIGTERM→SIGKILL），服务端 `-terminal-idle-timeout` 默认 10m 空闲关闭；WebUI 轻量 ANSI 渲染（无 xterm.js 依赖）。
 - 流式输出：任务执行期间 agent 复用 `TypeResult` 发送 `status:"partial"`（`{"stream":"stdout","chunk":"..."}`），服务端累加到 `task.output` 并广播 `task_partial` 事件；最终结果仍为 `status:"ok"/"error"`。
 - Agent 自守护：`agent -supervise` 启动监督进程自动拉起崩溃的子进程（指数退避），单实例锁 `-lock-file`（默认 `<tmpdir>/droidmux-agent.lock`，flock），重复实例以退出码 3 退出。
 - 入口应用：`MainActivity` 配置 C2/device/PSK/token/严格模式/可选隧道/开机自动恢复 → 后台 `DeployFlow`；`EntryAccessibilityService` 遍历交互窗口读取配对弹窗与无线调试页文本（跳过自身窗口），`PairingCapture` 区分配对/连接端点；`Kadb` 完成无线配对并校验 shell `uid=2000`；`Deployer` 写入/校验/启动 arm64 agent；成功后 `disableSelf()` 关闭无障碍，失败保留无障碍并回滚。详见 `docs/entry-app.md`。
 
 ### 9.5 产物与体积
 
-- `bin/droidmux-server`：约 **8.8 MiB**（`CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`），含 embed WebUI；15 MiB 硬上限 / 10MB 目标内。
-- WebUI `server/web/dist`：约 24KB（`index.html` 0.4KB、JS 20KB、CSS 3.8KB；JS gzip 约 8KB）。
+- `bin/droidmux-server`：约 **9.0 MiB** / 9,482,364 字节（`CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.version=..."`），含 embed WebUI；15 MiB 硬上限内，基线记录在 `scripts/size-baseline.txt`。
+- WebUI `server/web/dist`：约 63KB（`index.html` 0.4KB、JS 56KB gzip 约 20KB、CSS 6KB）。
 - Agent/Tunnel 交叉编译：`GOOS=linux GOARCH=arm64 CGO_ENABLED=0` 可在 Android 真机运行（已实测 Pixel 4a 5G / Android 12）。
 - 入口 APK：Debug 约 20 MiB（未压缩 dex，真机端到端验证用）；Release 经 R8/资源裁剪约 **9.9 MiB**（未签名，发布前需签名）；内置 arm64 agent 资源约 7.1 MiB。
 
@@ -384,6 +389,7 @@ make release          # web-build → build → 可选 UPX
 make size-check       # ≤15 MiB 门禁
 make test             # go test ./... -race
 make e2e              # 本地全链路集成测试
+./scripts/verify.sh   # 唯一门禁：gofmt/vet/test -race/e2e/size-check/WebUI 体积（--android 追加 Gradle）
 make generate-protocol
 
 # 入口 APK（自动交叉编译 agent 并打入 assets）
@@ -395,7 +401,9 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew assembleRelease   # 未�
 ### 9.7 与设计稿的差异 / 尚未落地
 
 - §8 的 Android 端多语言拆分（Kotlin/C++/Rust/DSL）为演进参考；当前 Android agent 实际为 **纯 Go**，Kotlin 实现入口应用（配对/部署编排与 `Deployer`）。
-- 入口应用已具备 Android Gradle 工程、最小原生 UI、无障碍读取配对码/端口、Kadb 无线调试配对与连接、`Deployer` 部署及成功后自动关闭无障碍（`docs/entry-app.md`），并已在 Pixel 4a 5G / Android 12 完成端到端验证（含 supervisor 重启与失败回滚路径）；Release R8 APK 已构建，尚未进行真机回归与正式签名。
+- 入口应用已具备 Android Gradle 工程、最小原生 UI、无障碍读取配对码/端口、Kadb 无线调试配对与连接、`Deployer` 部署及成功后自动关闭无障碍（`docs/entry-app.md`），并已在 Pixel 4a 5G / Android 12、OPPO PCLM50 / Android 12 完成端到端验证；签名 Release（外部临时 keystore、R8 裁剪）已在 OPPO 真机完成配对/部署/隧道/supervisor/开机恢复回归，正式发布仍需使用项目自有 keystore。
 - Agent 的崩溃自恢复已由 `-supervise` 监督模式 + 单实例 `flock` 实现；L2 agent 可选内置 L3 tunnel 客户端同进程运行（`-tunnel-*`，由 supervisor 统一拉起）；无 root 重启恢复通过入口应用 AccessibilityService 自动化实现（opt-in，需保持无障碍开启、解锁与 Wi-Fi），已在无 root 的 OPPO PCLM50 / Android 12（ColorOS V12.1）完成重启自动恢复真机验证，详见 `docs/self-recovery.md`。
-- 协议未实现固定头/TLV 外层 framing（Fory 信封直接作为 WS 消息）；已实现重放窗口、PSK 多密钥轮换、三级 RBAC 与内存+slog 审计（审计未落盘到独立存储）。
+- 协议未实现固定头/TLV 外层 framing（Fory 信封直接作为 WS 消息）；已实现重放窗口、PSK 多密钥轮换、三级 RBAC、审计落盘（JSONL + sha256 哈希链）与内存缓冲，任务历史游标分页与过滤。
+- 隧道已实现 v2 流控（信用窗口/背压/慢流隔离），v1 保留兼容；服务端接入 `scripts/verify.sh`、GitHub Actions（go/web/entry-app）与外部 keystore 签名配置（`entry-app/signing.properties` 或 `DROIDMUX_SIGNING_PROPERTIES`，不入库）。
+- 已实现 WebUI 文件管理（列目录/分块上传下载/删除/预览）与交互终端（轻量 ANSI 渲染）；尚未实现/另行设计：多节点与设备归属租约、外部 SQL 存储、死信队列、入口应用通知降级手动流程与多厂商机型回归、完整终端仿真；详细设计见 `docs/architecture.md`。
 - 服务端仍为单节点内存 + JSON 快照；§8.3 的边缘/Broker/Teamserver/死信分层与数据库后端仅为设计。

@@ -12,12 +12,19 @@ const (
 	TypeTask      = MessageTypeTask
 	TypeResult    = MessageTypeResult
 	TypeError     = MessageTypeError
+
+	TypeSessionOpen  = MessageTypeSessionOpen
+	TypeSessionData  = MessageTypeSessionData
+	TypeSessionClose = MessageTypeSessionClose
 )
 
-// Valid reports whether t is one of the five message types defined by v1.
+// Valid reports whether t is a message type known to this package. Session
+// types are additive extensions of v1; peers that do not know them treat them
+// as ignorable unknown types.
 func (t MessageType) Valid() bool {
 	switch t {
-	case TypeRegister, TypeHeartbeat, TypeTask, TypeResult, TypeError:
+	case TypeRegister, TypeHeartbeat, TypeTask, TypeResult, TypeError,
+		TypeSessionOpen, TypeSessionData, TypeSessionClose:
 		return true
 	default:
 		return false

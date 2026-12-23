@@ -44,6 +44,13 @@ type Config struct {
 	Executor     Executor
 	Codec        *protocol.Codec
 	Logger       *slog.Logger
+	// ExtraCapabilities are appended to executor task types on register.
+	ExtraCapabilities []string
+	// EnableTerminal enables interactive session support and advertises the
+	// "terminal" capability.
+	EnableTerminal      bool
+	TerminalShell       string
+	TerminalMaxSessions int
 
 	dial     dialFunc
 	sleep    func(ctx context.Context, d time.Duration) error

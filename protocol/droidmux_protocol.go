@@ -29,12 +29,15 @@ import (
 type MessageType int32
 
 const (
-	MessageTypeUnknown   MessageType = 0
-	MessageTypeRegister  MessageType = 1
-	MessageTypeHeartbeat MessageType = 2
-	MessageTypeTask      MessageType = 3
-	MessageTypeResult    MessageType = 4
-	MessageTypeError     MessageType = 5
+	MessageTypeUnknown      MessageType = 0
+	MessageTypeRegister     MessageType = 1
+	MessageTypeHeartbeat    MessageType = 2
+	MessageTypeTask         MessageType = 3
+	MessageTypeResult       MessageType = 4
+	MessageTypeError        MessageType = 5
+	MessageTypeSessionOpen  MessageType = 6
+	MessageTypeSessionData  MessageType = 7
+	MessageTypeSessionClose MessageType = 8
 )
 
 // Type ID 3678955786 is generated from droidmux.protocol.RegisterPayload
@@ -133,6 +136,51 @@ func (m *Envelope) FromBytes(data []byte) error {
 	return getFory().Deserialize(data, m)
 }
 
+// Type ID 1369725338 is generated from droidmux.protocol.SessionOpenPayload
+type SessionOpenPayload struct {
+	SessionId string `fory:"id=1"`
+	Kind      string `fory:"id=2"`
+	Cols      int32  `fory:"id=3"`
+	Rows      int32  `fory:"id=4"`
+}
+
+func (m *SessionOpenPayload) ToBytes() ([]byte, error) {
+	return getFory().Serialize(m)
+}
+
+func (m *SessionOpenPayload) FromBytes(data []byte) error {
+	return getFory().Deserialize(data, m)
+}
+
+// Type ID 3522234507 is generated from droidmux.protocol.SessionDataPayload
+type SessionDataPayload struct {
+	SessionId string `fory:"id=1"`
+	Data      []byte `fory:"id=2,type=bytes"`
+}
+
+func (m *SessionDataPayload) ToBytes() ([]byte, error) {
+	return getFory().Serialize(m)
+}
+
+func (m *SessionDataPayload) FromBytes(data []byte) error {
+	return getFory().Deserialize(data, m)
+}
+
+// Type ID 1045188414 is generated from droidmux.protocol.SessionClosePayload
+type SessionClosePayload struct {
+	SessionId string `fory:"id=1"`
+	Reason    string `fory:"id=2"`
+	ExitCode  int32  `fory:"id=3"`
+}
+
+func (m *SessionClosePayload) ToBytes() ([]byte, error) {
+	return getFory().Serialize(m)
+}
+
+func (m *SessionClosePayload) FromBytes(data []byte) error {
+	return getFory().Deserialize(data, m)
+}
+
 func RegisterTypes(f *fory.Fory) error {
 	if err := f.RegisterEnum(MessageType(0), 867325712); err != nil {
 		return err
@@ -153,6 +201,15 @@ func RegisterTypes(f *fory.Fory) error {
 		return err
 	}
 	if err := f.RegisterStruct(Envelope{}, 1273840303); err != nil {
+		return err
+	}
+	if err := f.RegisterStruct(SessionOpenPayload{}, 1369725338); err != nil {
+		return err
+	}
+	if err := f.RegisterStruct(SessionDataPayload{}, 3522234507); err != nil {
+		return err
+	}
+	if err := f.RegisterStruct(SessionClosePayload{}, 1045188414); err != nil {
 		return err
 	}
 	return nil

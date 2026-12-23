@@ -23,6 +23,19 @@ const (
 	StatusCancelled  Status = "cancelled"
 )
 
+// Terminal reports whether the task has reached a final state. Timed-out
+// tasks remain attached to their device until a late result or grace release,
+// so callers that persist final history should still treat StatusTimedOut as
+// final once the task is no longer in flight.
+func (s Status) Terminal() bool {
+	switch s {
+	case StatusCompleted, StatusFailed, StatusTimedOut, StatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
 const (
 	// DefaultHistoryLimit is the maximum number of task records kept in memory.
 	DefaultHistoryLimit = 500
@@ -50,6 +63,9 @@ type Task struct {
 	OutputTruncated bool                    `json:"output_truncated,omitempty"`
 	Result          *protocol.ResultPayload `json:"result,omitempty"`
 	Error           string                  `json:"error,omitempty"`
+	// Seq is the history journal sequence assigned by the store; zero for
+	// tasks that only exist in memory.
+	Seq uint64 `json:"seq,omitempty"`
 }
 
 // Queue is an in-memory per-device FIFO task queue with at most one
@@ -109,8 +125,9 @@ func (q *Queue) Enqueue(deviceID, taskType string, params json.RawMessage, timeo
 	q.tasks[t.TaskID] = t
 	q.pending[deviceID] = append(q.pending[deviceID], t.TaskID)
 	q.trimLocked()
+	cp := copyTask(t)
 	q.mu.Unlock()
-	return copyTask(t)
+	return cp
 }
 
 // EnqueueFront inserts a pending task at the front of the device's queue so
@@ -132,8 +149,9 @@ func (q *Queue) EnqueueFront(deviceID, taskType string, params json.RawMessage, 
 	q.tasks[t.TaskID] = t
 	q.pending[deviceID] = append([]string{t.TaskID}, q.pending[deviceID]...)
 	q.trimLocked()
+	cp := copyTask(t)
 	q.mu.Unlock()
-	return copyTask(t)
+	return cp
 }
 
 // ClaimNext claims the first pending task for deviceID that canRun accepts,
@@ -205,17 +223,18 @@ func (q *Queue) FailDispatch(taskID, code, message string, now time.Time) (Task,
 // device disconnects): a dispatched task is re-queued at the front of the
 // pending list, while a timed-out task stays timed_out and stops poisoning the
 // device. It reports whether an in-flight task was released.
-func (q *Queue) RequeueInFlight(deviceID string, now time.Time) bool {
+// It returns the released task copy (if any).
+func (q *Queue) RequeueInFlight(deviceID string, now time.Time) (Task, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	taskID := q.inflight[deviceID]
 	if taskID == "" {
-		return false
+		return Task{}, false
 	}
 	t := q.tasks[taskID]
 	if t == nil {
 		delete(q.inflight, deviceID)
-		return true
+		return Task{}, true
 	}
 	q.releaseLocked(t)
 	if t.Status == StatusDispatched {
@@ -224,7 +243,7 @@ func (q *Queue) RequeueInFlight(deviceID string, now time.Time) bool {
 		t.DispatchMsgID = ""
 		q.pending[deviceID] = append([]string{t.TaskID}, q.pending[deviceID]...)
 	}
-	return true
+	return copyTask(t), true
 }
 
 // AppendPartial accumulates a streamed stdout chunk for an in-flight task
@@ -448,6 +467,33 @@ func (q *Queue) Restore(tasks []Task, now time.Time) {
 	q.trimLocked()
 }
 
+// ClearTerminal drops terminal task records for deviceID (or all devices when
+// deviceID is empty) while keeping active/in-flight tasks. It returns the
+// number of removed records.
+func (q *Queue) ClearTerminal(deviceID string) int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	inflight := make(map[string]bool, len(q.inflight))
+	for _, id := range q.inflight {
+		inflight[id] = true
+	}
+	removed := 0
+	for id, t := range q.tasks {
+		if deviceID != "" && t.DeviceID != deviceID {
+			continue
+		}
+		if inflight[t.TaskID] || !t.Status.Terminal() {
+			continue
+		}
+		delete(q.tasks, id)
+		if t.DispatchMsgID != "" && q.byMsgID[t.DispatchMsgID] == id {
+			delete(q.byMsgID, t.DispatchMsgID)
+		}
+		removed++
+	}
+	return removed
+}
+
 // Get returns a copy of a task record.
 func (q *Queue) Get(taskID string) (Task, bool) {
 	q.mu.Lock()
@@ -466,6 +512,35 @@ func (q *Queue) List() []Task {
 	out := make([]Task, 0, len(q.tasks))
 	for _, t := range q.tasks {
 		out = append(out, copyTask(t))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].TaskID < out[j].TaskID
+	})
+	return out
+}
+
+// ActiveTasks returns pending tasks, dispatched tasks, and in-flight
+// timed-out tasks (the subset that must survive a snapshot).
+func (q *Queue) ActiveTasks() []Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	inflight := make(map[string]bool, len(q.inflight))
+	for _, id := range q.inflight {
+		inflight[id] = true
+	}
+	out := make([]Task, 0)
+	for _, t := range q.tasks {
+		switch t.Status {
+		case StatusPending, StatusDispatched:
+			out = append(out, copyTask(t))
+		case StatusTimedOut:
+			if inflight[t.TaskID] {
+				out = append(out, copyTask(t))
+			}
+		}
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {

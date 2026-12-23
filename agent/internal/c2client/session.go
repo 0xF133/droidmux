@@ -10,6 +10,7 @@ import (
 	"github.com/apache/fory/go/fory/optional"
 	"github.com/gorilla/websocket"
 
+	"droidmux/agent/internal/terminal"
 	"droidmux/internal/id"
 	"droidmux/protocol"
 )
@@ -151,6 +152,24 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 	w := newConnWriter(conn, c.cfg.Codec)
 	go w.pingLoop()
 	defer w.close()
+	var sessions *terminal.Manager
+	if c.cfg.EnableTerminal {
+		sessions = terminal.NewManager(terminal.Callbacks{
+			OnData: func(sessionID string, data []byte) {
+				_ = w.writePayload(protocol.TypeSessionData, &protocol.SessionDataPayload{
+					SessionId: sessionID, Data: append([]byte(nil), data...),
+				})
+			},
+			OnClose: func(sessionID, reason string, exitCode int32) {
+				_ = w.writePayload(protocol.TypeSessionClose, &protocol.SessionClosePayload{
+					SessionId: sessionID, Reason: reason, ExitCode: exitCode,
+				})
+			},
+		}, terminal.Config{
+			Shell: c.cfg.TerminalShell, MaxSessions: c.cfg.TerminalMaxSessions, Logger: c.log,
+		})
+		defer sessions.CloseAll("disconnect")
+	}
 	stopWatch := make(chan struct{})
 	defer close(stopWatch)
 	go func() {
@@ -162,9 +181,14 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 		}
 	}()
 
+	caps := append([]string{}, c.cfg.ExtraCapabilities...)
+	caps = append(caps, c.cfg.Executor.Types()...)
+	if sessions != nil {
+		caps = append(caps, "terminal")
+	}
 	if err := w.writePayload(protocol.TypeRegister, &protocol.RegisterPayload{
 		DeviceId:       c.cfg.DeviceID,
-		Capabilities:   c.cfg.Executor.Types(),
+		Capabilities:   caps,
 		AndroidVersion: c.cfg.AndroidVersion,
 		Model:          c.cfg.Model,
 		DeviceToken:    c.cfg.DeviceToken,
@@ -230,6 +254,42 @@ func (c *Client) session(ctx context.Context, conn *websocket.Conn) error {
 				continue
 			}
 			c.log.Warn("c2 server error", "code", p.Code, "message", p.MessageText, "related_msg_id", p.RelatedMsgId)
+		case protocol.TypeSessionOpen:
+			var p protocol.SessionOpenPayload
+			if err := env.DecodePayload(&p); err != nil {
+				c.log.Warn("invalid session_open payload", "err", err)
+				continue
+			}
+			if sessions == nil {
+				_ = w.writePayload(protocol.TypeSessionClose, &protocol.SessionClosePayload{
+					SessionId: p.SessionId, Reason: "terminal disabled", ExitCode: -1,
+				})
+				continue
+			}
+			if err := sessions.Open(p.SessionId, p.Kind, int(p.Cols), int(p.Rows)); err != nil {
+				c.log.Warn("terminal open failed", "session_id", p.SessionId, "err", err)
+				_ = w.writePayload(protocol.TypeSessionClose, &protocol.SessionClosePayload{
+					SessionId: p.SessionId, Reason: err.Error(), ExitCode: -1,
+				})
+			}
+		case protocol.TypeSessionData:
+			var p protocol.SessionDataPayload
+			if err := env.DecodePayload(&p); err != nil {
+				c.log.Warn("invalid session_data payload", "err", err)
+				continue
+			}
+			if sessions != nil {
+				sessions.Input(p.SessionId, p.Data)
+			}
+		case protocol.TypeSessionClose:
+			var p protocol.SessionClosePayload
+			if err := env.DecodePayload(&p); err != nil {
+				c.log.Warn("invalid session_close payload", "err", err)
+				continue
+			}
+			if sessions != nil {
+				sessions.Close(p.SessionId, p.Reason)
+			}
 		default:
 			c.log.Warn("ignoring unexpected c2 message", "type", env.Type)
 		}

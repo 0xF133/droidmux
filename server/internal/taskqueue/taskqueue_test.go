@@ -269,7 +269,7 @@ func TestRequeueInFlight(t *testing.T) {
 	if _, ok := q.ClaimNext("dev-1", "msg-1", now, nil); !ok {
 		t.Fatal("ClaimNext failed")
 	}
-	if !q.RequeueInFlight("dev-1", now.Add(time.Second)) {
+	if _, ok := q.RequeueInFlight("dev-1", now.Add(time.Second)); !ok {
 		t.Fatal("RequeueInFlight = false, want true")
 	}
 	got, _ := q.Get(t1.TaskID)
@@ -292,14 +292,14 @@ func TestRequeueInFlight(t *testing.T) {
 	if expired := q.SweepExpired(now.Add(20 * time.Second)); len(expired) != 1 || expired[0].TaskID != t1.TaskID {
 		t.Fatalf("SweepExpired = %+v", expired)
 	}
-	if !q.RequeueInFlight("dev-1", now.Add(21*time.Second)) {
+	if _, ok := q.RequeueInFlight("dev-1", now.Add(21*time.Second)); !ok {
 		t.Fatal("RequeueInFlight after timeout = false")
 	}
 	next, ok = q.ClaimNext("dev-1", "msg-4", now.Add(21*time.Second), nil)
 	if !ok || next.TaskID != t2.TaskID {
 		t.Fatalf("ClaimNext after releasing timed-out task = %+v, %v", next, ok)
 	}
-	if q.RequeueInFlight("dev-unknown", now) {
+	if _, ok := q.RequeueInFlight("dev-unknown", now); ok {
 		t.Fatal("RequeueInFlight(unknown) = true")
 	}
 }
@@ -467,5 +467,36 @@ func TestAppendPartialOutputCap(t *testing.T) {
 	got, _ := q.Get(task.TaskID)
 	if len(got.Output) != DefaultMaxTaskOutput || !got.OutputTruncated {
 		t.Fatalf("output len=%d truncated=%v, want %d/true", len(got.Output), got.OutputTruncated, DefaultMaxTaskOutput)
+	}
+}
+
+func TestClearTerminalTasks(t *testing.T) {
+	q := New()
+	now := time.Unix(1700000000, 0)
+	done := q.Enqueue("dev-1", "shell", nil, 10, now)
+	q.ClaimNext("dev-1", "m1", now, nil)
+	q.Complete(protocol.ResultPayload{TaskId: done.TaskID, Status: "ok", Data: []byte(`{}`)}, now)
+	pending := q.Enqueue("dev-1", "shell", nil, 10, now)
+	other := q.Enqueue("dev-2", "shell", nil, 10, now)
+	q.ClaimNext("dev-2", "m2", now, nil)
+	q.Complete(protocol.ResultPayload{TaskId: other.TaskID, Status: "ok", Data: []byte(`{}`)}, now)
+
+	if removed := q.ClearTerminal("dev-1"); removed != 1 {
+		t.Fatalf("ClearTerminal(dev-1) removed %d, want 1", removed)
+	}
+	if _, ok := q.Get(done.TaskID); ok {
+		t.Fatal("terminal task still present")
+	}
+	if _, ok := q.Get(pending.TaskID); !ok {
+		t.Fatal("pending task was removed")
+	}
+	if _, ok := q.Get(other.TaskID); !ok {
+		t.Fatal("other device task was removed")
+	}
+	if removed := q.ClearTerminal(""); removed != 1 {
+		t.Fatalf("ClearTerminal(all) removed %d, want 1", removed)
+	}
+	if _, ok := q.Get(other.TaskID); ok {
+		t.Fatal("other device task still present after global clear")
 	}
 }

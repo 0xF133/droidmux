@@ -1,9 +1,22 @@
+import java.util.Properties
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
 
 plugins {
     id("com.android.application")
 }
+
+// Release signing is read from an external properties file (never committed):
+// DROIDMUX_SIGNING_PROPERTIES or entry-app/signing.properties with keys
+// storeFile, storePassword, keyAlias, keyPassword.
+val signingProps = Properties()
+val signingPropsPath = System.getenv("DROIDMUX_SIGNING_PROPERTIES")
+    ?: rootProject.file("signing.properties").takeIf { it.exists() }?.absolutePath
+if (signingPropsPath != null) {
+    File(signingPropsPath).inputStream().use { signingProps.load(it) }
+}
+val releaseSigningReady = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+    .all { !signingProps.getProperty(it).isNullOrBlank() }
 
 android {
     namespace = "com.droidmux.entry"
@@ -15,7 +28,7 @@ android {
         minSdk = 30
         targetSdk = 37
         versionCode = 1
-        versionName = "0.1.0"
+        versionName = System.getenv("DROIDMUX_VERSION") ?: "0.1.0"
     }
 
     compileOptions {
@@ -23,8 +36,22 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    signingConfigs {
+        if (releaseSigningReady) {
+            create("release") {
+                storeFile = File(signingProps.getProperty("storeFile"))
+                storePassword = signingProps.getProperty("storePassword")
+                keyAlias = signingProps.getProperty("keyAlias")
+                keyPassword = signingProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (releaseSigningReady) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.provider.Settings
 import android.service.quicksettings.TileService
 import android.view.accessibility.AccessibilityEvent
@@ -18,11 +19,13 @@ class EntryAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        Log.i(TAG, "accessibility connected pid=${android.os.Process.myPid()}")
         RecoveryController.maybeStart(applicationContext)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        Log.i(TAG, "accessibility destroyed pid=${android.os.Process.myPid()}")
         super.onDestroy()
     }
 
@@ -296,6 +299,7 @@ class EntryAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "DroidMuxEntry"
         @Volatile var instance: EntryAccessibilityService? = null
 
         fun isEnabled(context: Context): Boolean {
@@ -315,17 +319,28 @@ class ServiceAccessibilityControl(private val context: Context) : AccessibilityC
     override fun disable() {
         // Opt-in boot recovery requires the accessibility service to stay enabled.
         if (EntryPrefs.load(context).autoRecover) return
-        val svc = EntryAccessibilityService.instance
+        var svc = EntryAccessibilityService.instance
         if (svc == null) {
             // Manual pairing without ever enabling the service: nothing to disable.
             if (!EntryAccessibilityService.isEnabled(context)) return
-            throw IllegalStateException("accessibility service is enabled but not connected")
+            // The system may be reconnecting the service; wait briefly.
+            var attempts = 0
+            while (svc == null && attempts < 30) {
+                Thread.sleep(100)
+                svc = EntryAccessibilityService.instance
+                attempts++
+            }
+            if (svc == null) {
+                Log.w("DroidMuxEntry", "disable: enabled but instance is null")
+                throw IllegalStateException("accessibility service is enabled but not connected")
+            }
         }
+        val bound = svc ?: throw IllegalStateException("accessibility service is enabled but not connected")
         val done = CountDownLatch(1)
         var failure: Throwable? = null
         Handler(Looper.getMainLooper()).post {
             try {
-                svc.disableSelf()
+                bound.disableSelf()
             } catch (t: Throwable) {
                 failure = t
             } finally {
